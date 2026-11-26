@@ -32,6 +32,7 @@
 - [[dmc2-gift-ideas]]: gift batch project; Jonas stock 1x2x4 or 1x1x8 in bar; chosen: "ingot" magnetic click slider (brass top on aluminum railed base) with custom engraving; mass-produce with minimal hassle.
 - STOCK SIZE (Jonas 2026-11-16): his "1x1" bar is actually 32 x 32 mm, not 25.4. Always confirm measured stock dimensions before posting CAM. Op 2 Find stock must use the length after op 1 (gauge: 119 mm, not 120.45).
 - [[dmc2-vise-geometry]]: two-station vise dimensions (jaws 95.5 mm long, fixed centre block, 1.9 mm ledges, stops per station).
+- [[dmc2-toothed-vise-bars]]: new toothed stepped insert bars (T23 dovetail pull-down teeth), options A/B/C rendered 2026-11-26, waiting on Jonas (which vise, cut depth, stations, material, step height).
 - [[dmc2-ingot-slider-job]]: ingot fidget slider gift job (slider first cut 2026-11-18, clean; base not cut; programs on the mill PC): dimensions, stock, shims, programs, feedback, PRs.
 - [[dmc2-stickout-gauge-job]]: third part, stick-out gauge; op 1 and op 2 CUT 2026-11-18 (op 1 dish rim gouged by chamfer cone; op 2 blend very good). Data in project files stickout-gauge/*-run-1/ and rcnc logs/* branches.
 - [[dmc2-homing-test]]: X/Y homing repeatability (rcnc PR #15): Y 5 um, X 8.7 um std dev but X limit switch once shifted 0.1 mm; Jonas: good enough for first-op work offsets, op 2 still probed.
