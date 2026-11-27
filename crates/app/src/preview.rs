@@ -23,6 +23,9 @@ pub struct Toolpath {
     pub rapid_length: f64,
     /// The program's operations, with each one's tool, work offset and estimated time.
     pub ops: Vec<machine::runfrom::ProgramOp>,
+    /// Tool changes the rack makes by itself, and the ones left to do by hand (line, tool, why).
+    pub rack_changes: usize,
+    pub hand_changes: Vec<(usize, u32, String)>,
 }
 
 /// What the controller knows that changes how a program runs: tools,
@@ -66,6 +69,9 @@ impl Toolpath {
         };
         let mut pos: Axes = interp.position;
         let mut steps = 0usize;
+        // the rack's moves, drawn but kept out of the path's extent (the rack is far from the part)
+        let mut rack = setup.rack.clone();
+        let mut rack_segs: Vec<PathSeg> = Vec::new();
         loop {
             let step = match interp.next_step() {
                 Ok(Some(s)) => s,
@@ -89,6 +95,53 @@ impl Toolpath {
             for op in &step.ops {
                 if let Op::Probe { to, .. } = op {
                     interp.probe_result(*to);
+                }
+                if let (Op::ToolChange { tool }, Some(r)) = (op, rack.as_mut()) {
+                    // follow the change as the controller would decide it, from what it knows now
+                    use machine::atc::{decide, plan, Decision};
+                    if *tool != 0 && *tool == r.loaded {
+                        continue;
+                    }
+                    match decide(&r.settings, &r.state, r.loaded, *tool) {
+                        Decision::Auto { drop, pick } => {
+                            let start = [pos[0], pos[1], pos[2]];
+                            let mut from = start;
+                            for m in plan(&r.settings, drop, pick, start, r.travel_feed) {
+                                let (mut a, mut b) = (pos, pos);
+                                a[..3].copy_from_slice(&from);
+                                b[..3].copy_from_slice(&m.to);
+                                rack_segs.push(PathSeg { a: work(&a), b: work(&b), rapid: false, line: step.line });
+                                from = m.to;
+                            }
+                            // and back over where it started, still up
+                            let mut a = pos;
+                            a[..3].copy_from_slice(&from);
+                            let mut b = pos;
+                            b[2] = from[2];
+                            rack_segs.push(PathSeg { a: work(&a), b: work(&b), rapid: false, line: step.line });
+                            if let Some(t) = drop {
+                                r.state.in_pocket.insert(t);
+                            }
+                            if let Some(t) = pick {
+                                r.state.in_pocket.remove(&t);
+                            }
+                            r.loaded = pick.unwrap_or(0);
+                            r.state.spindle_empty = pick.is_none();
+                            path.rack_changes += 1;
+                        }
+                        Decision::Manual(why) => {
+                            path.hand_changes.push((step.line, *tool, why.unwrap_or_default()));
+                            r.loaded = *tool;
+                            r.state.spindle_empty = false;
+                            r.state.in_pocket.remove(tool);
+                        }
+                        Decision::Refuse(why) => {
+                            path.error = Some(format!("line {}: tool change to T{tool}: {why}", step.line + 1));
+                        }
+                    }
+                    if path.error.is_some() {
+                        break;
+                    }
                 }
                 let rapid = matches!(op, Op::Rapid { .. });
                 let moves = match op {
@@ -138,6 +191,7 @@ impl Toolpath {
             path.min = [0.0; 3];
             path.max = [0.0; 3];
         }
+        path.segs.extend(rack_segs);
         path
     }
 }
@@ -536,6 +590,47 @@ pub fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rack_setup() -> Setup {
+        use machine::runfrom::RackSetup;
+        use machine::{AtcSettings, AtcState, Pocket, PocketKind};
+        let pocket = |tool, x: f64| Pocket { tool, x, y: 500.0, seat_z: -80.0, kind: PocketKind::Tool };
+        Setup {
+            rack: Some(RackSetup {
+                settings: AtcSettings { enabled: true, pockets: vec![pocket(1, 100.0), pocket(2, 140.0)], ..Default::default() },
+                state: AtcState { in_pocket: [1, 2].into(), spindle_empty: true, ..Default::default() },
+                loaded: 0,
+                travel_feed: 3000.0,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_preview_follows_the_tool_rack_through_a_program() {
+        let setup = rack_setup();
+        let path = Toolpath::build("G53 G0 X10 Y300 Z-20\nT1 M6\nG53 G1 X20 F500\nT2 M6\nG53 G1 X30\nT7 M6\nG53 G1 X40\nT1 M6\nM30", &setup);
+        assert_eq!(path.error, None);
+        // T1 out, T1 away + T2 out; then T7 by hand (no pocket), and T1 by hand because T7 has no pocket to go to
+        assert_eq!(path.rack_changes, 2);
+        assert_eq!(path.hand_changes.iter().map(|h| (h.0, h.1)).collect::<Vec<_>>(), [(5, 7), (7, 1)]);
+        // the rack's moves are drawn: down to pocket 1's seat (-80.5) and pocket 2's
+        let at = |x: f64, z: f64| path.segs.iter().any(|s| (s.b[0] - x).abs() < 1e-6 && (s.b[2] - z).abs() < 1e-6);
+        assert!(at(100.0, -80.5) && at(140.0, -80.5));
+        // ... but the extent stays the part's: X 10 to 40, not the rack at X 140, Y 500
+        assert!(path.max[0] <= 40.0 + 1e-9 && path.max[1] <= 300.0 + 1e-9, "{:?}", path.max);
+    }
+
+    #[test]
+    fn the_preview_stops_at_a_change_the_rack_must_refuse() {
+        let mut setup = rack_setup();
+        let r = setup.rack.as_mut().unwrap();
+        // T1 is said to be both in the spindle and in its pocket
+        r.loaded = 1;
+        r.state.spindle_empty = false;
+        let path = Toolpath::build("T2 M6\nM30", &setup);
+        assert!(path.error.unwrap().contains("line 1: tool change to T2: T1 is in the spindle but its pocket is marked full"));
+    }
 
     /// A 3D-finishing-like path: a dense raster of tiny feed moves.
     fn dense_path(n: usize) -> Toolpath {

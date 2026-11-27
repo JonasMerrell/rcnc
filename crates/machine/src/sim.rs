@@ -90,6 +90,130 @@ pub struct SimWorld {
     /// steps. Inside the pad the probe trips at `probe_z` as ever, anywhere else only down at the table.
     /// `None`: the whole table is at `probe_z` (stock stands at the setter's height).
     pub setter_pad: Option<([i64; 2], [i64; 2], i64)>,
+    /// A nut-spinner tool rack (see `SimRack`). With one, the probe plane is the tool setter and
+    /// only a tool in the spindle touches it.
+    pub rack: Option<Arc<Mutex<SimRack>>>,
+}
+
+/// A tool as the simulated rack knows it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SimTool {
+    pub number: u32,
+    /// How much longer than the simulator's plain probe point, in Z steps: it touches the setter
+    /// that much higher.
+    pub length: i64,
+    /// Z steps its nut has come unscrewed (a release that failed part way): it hangs that much lower.
+    pub unscrewed: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SimPocket {
+    /// The pocket's axis and the spindle's Z at the pocket's seat, in machine steps (the board's
+    /// counters once homed).
+    pub x: i64,
+    pub y: i64,
+    pub seat: i64,
+    pub tool: Option<SimTool>,
+}
+
+/// A simulated nut-spinner rack. It follows the spindle's position and outputs:
+/// - reverse spin with a tool, over an empty pocket, down into the top of the lock: the tool is
+///   left in the pocket (or, for each entry of `stuck`, only unscrews that many Z steps);
+/// - forward spin with an empty spindle, over a full pocket, down to the seat: the tool is picked
+///   up (unless `no_thread` says the thread doesn't start); forward descents into the lock after
+///   that are counted as taps;
+/// - anything that would crash a real rack is noted in `crashes`.
+#[derive(Debug, Clone, Default)]
+pub struct SimRack {
+    pub pockets: Vec<SimPocket>,
+    pub held: Option<SimTool>,
+    /// Lock height and thread length, Z steps.
+    pub lock: i64,
+    pub thread: i64,
+    pub stuck: VecDeque<i64>,
+    pub no_thread: u32,
+    pub taps: u32,
+    pub events: Vec<String>,
+    pub crashes: Vec<String>,
+    /// The nut is down in a lock (one event per descent).
+    engaged: bool,
+    /// Highest speed the spindle was seen at, and the highest over the rack with the probe.
+    pub max_rpm: f64,
+}
+
+impl SimRack {
+    fn update(&mut self, p: &[i64; 6], o: &Outputs, xy_tol: i64, z_mm: i64) {
+        if o.spindle_on {
+            self.max_rpm = self.max_rpm.max(o.spindle_rpm);
+        }
+        let Some(i) = self.pockets.iter().position(|k| (p[0] - k.x).abs() <= xy_tol && (p[1] - k.y).abs() <= xy_tol) else {
+            self.engaged = false;
+            return;
+        };
+        let (seat, full) = (self.pockets[i].seat, self.pockets[i].tool.is_some());
+        let z = p[2];
+        let hang = self.held.map_or(0, |t| t.unscrewed);
+        // where the nut's bottom meets the top of the lock, as a spindle Z
+        let lock_top = seat + self.lock + hang;
+        if z < seat - 2 * z_mm {
+            self.note_crash(format!("spindle driven {} steps below pocket {i}'s seat", seat - z));
+        }
+        if self.held.is_some() && full && z < seat + self.thread + self.lock {
+            self.note_crash(format!("a tool was driven into pocket {i}, which is full"));
+        }
+        if z > lock_top + z_mm {
+            self.engaged = false;
+            return;
+        }
+        let spinning = o.spindle_on && o.spindle_rpm >= 300.0;
+        match self.held {
+            Some(mut tool) => {
+                if z <= lock_top - z_mm && !self.engaged {
+                    self.engaged = true;
+                    if !spinning {
+                        self.note_crash(format!("T{} was pushed into pocket {i}'s lock without spinning", tool.number));
+                    } else if o.spindle_ccw {
+                        match self.stuck.pop_front() {
+                            Some(by) => {
+                                tool.unscrewed += by;
+                                self.held = Some(tool);
+                                self.events.push(format!("release of T{} failed part way", tool.number));
+                            }
+                            None => {
+                                tool.unscrewed = 0;
+                                self.pockets[i].tool = Some(tool);
+                                self.held = None;
+                                self.events.push(format!("T{} released into pocket {i} at {:.0} rpm", tool.number, o.spindle_rpm));
+                            }
+                        }
+                    } else {
+                        self.taps += 1;
+                        self.events.push(format!("tap on T{} at {:.0} rpm", tool.number, o.spindle_rpm));
+                    }
+                }
+            }
+            None => {
+                if full && z <= seat + z_mm / 5 && !self.engaged {
+                    self.engaged = true;
+                    if !spinning || o.spindle_ccw {
+                        self.note_crash(format!("the spindle came down on pocket {i}'s nut {}", if spinning { "in reverse" } else { "without spinning" }));
+                    } else if self.no_thread > 0 {
+                        self.no_thread -= 1;
+                        self.events.push(format!("the thread did not start on pocket {i}"));
+                    } else {
+                        self.held = self.pockets[i].tool.take();
+                        self.events.push(format!("T{} threaded on at {:.0} rpm", self.held.unwrap().number, o.spindle_rpm));
+                    }
+                }
+            }
+        }
+    }
+
+    fn note_crash(&mut self, what: String) {
+        if self.crashes.last() != Some(&what) {
+            self.crashes.push(what);
+        }
+    }
 }
 
 pub struct Simulator {
@@ -137,6 +261,24 @@ pub fn dmc2_sim_config() -> MachineConfig {
     c
 }
 
+/// Give `c` a tool rack that fits the simulator: T1 to T3 and the touch probe along the Y home end,
+/// seats 60 mm up, the spindle reversible, the changer on. For trying programs with tool changes.
+pub fn add_demo_rack(c: &mut MachineConfig) {
+    use crate::atc::{Pocket, PocketKind};
+    let world = Simulator::new(Arc::new(ManualClock::default())).world;
+    let at = |c: &MachineConfig, axis: usize, mm: f64| homed_position(c, &world, axis, mm);
+    let (y, seat) = (at(c, 1, 250.0), at(c, 2, 60.0));
+    let probe = c.probing.probe_tool;
+    c.atc.pockets = [(probe, 60.0, PocketKind::Probe), (1, 100.0, PocketKind::Tool), (2, 140.0, PocketKind::Tool), (3, 180.0, PocketKind::Tool)]
+        .into_iter()
+        .filter(|p| p.0 != 0)
+        .map(|(tool, x, kind)| Pocket { tool, x: at(c, 0, x), y, seat_z: seat, kind })
+        .collect();
+    c.atc.clearance_z = at(c, 2, 125.0);
+    c.atc.enabled = true;
+    c.spindle_reversible = true;
+}
+
 /// Machine coordinate of physical position `mm` (from the low end of travel)
 /// once the axis is homed (to within the home switch's release distance).
 pub fn homed_position(c: &MachineConfig, world: &SimWorld, axis: usize, mm: f64) -> f64 {
@@ -150,6 +292,32 @@ pub fn homed_position(c: &MachineConfig, world: &SimWorld, axis: usize, mm: f64)
 }
 
 impl Simulator {
+    /// Stand the tool rack of `c.atc` in the simulated machine, with `tools` (number, length in mm
+    /// over the plain probe point) in their pockets. Returns the rack, to look at afterwards.
+    pub fn add_rack(&mut self, c: &MachineConfig, tools: &[(u32, f64)]) -> Arc<Mutex<SimRack>> {
+        let zs = c.axes[2].steps_per_unit;
+        let steps = |axis: usize, machine: f64| (machine * c.axes[axis].steps_per_unit).round() as i64;
+        let rack = SimRack {
+            pockets: c
+                .atc
+                .pockets
+                .iter()
+                .map(|p| SimPocket {
+                    x: steps(0, p.x),
+                    y: steps(1, p.y),
+                    seat: steps(2, p.seat_z),
+                    tool: tools.iter().find(|t| t.0 == p.tool).map(|t| SimTool { number: t.0, length: (t.1 * zs) as i64, unscrewed: 0 }),
+                })
+                .collect(),
+            lock: (c.atc.lock_height * zs) as i64,
+            thread: (c.atc.thread_length * zs) as i64,
+            ..Default::default()
+        };
+        let rack = Arc::new(Mutex::new(rack));
+        self.world.rack = Some(rack.clone());
+        rack
+    }
+
     /// Put an `x` by `y` mm block, `h` mm tall, on the table in the middle of the X/Y travel.
     pub fn add_stock(&mut self, c: &MachineConfig, x: f64, y: f64, h: f64) {
         let w = &self.world;
@@ -196,6 +364,7 @@ impl Simulator {
             lean: 0.0,
             lean_about: 0,
             setter_pad: None,
+            rack: None,
         };
         let physical = [36_000, 26_000, 30_000, 0, 0, 0];
         let last_time = clock.now();
@@ -240,7 +409,12 @@ impl Simulator {
                 Some((x, y, table)) if !((x[0]..=x[1]).contains(&p[0]) && (y[0]..=y[1]).contains(&p[1])) => table,
                 _ => self.world.probe_z,
             };
-            return self.probe_override || p[2] <= floor || in_block;
+            // with a tool rack, only a tool in the spindle reaches the setter (or the table)
+            let plane = match &self.world.rack {
+                Some(rack) => rack.lock().unwrap().held.is_some_and(|t| p[2] <= floor + t.length + t.unscrewed),
+                None => p[2] <= floor,
+            };
+            return self.probe_override || plane || in_block;
         }
         if Some(*input) == c.estop {
             return self.estop_pressed;
@@ -383,6 +557,11 @@ impl Backend for Simulator {
         self.config()?;
         self.outputs = *outputs;
         self.advance();
+        if let (Some(rack), Some(c)) = (&self.world.rack, &self.config) {
+            let spu = c.axes[0].steps_per_unit;
+            let counters: [i64; 6] = std::array::from_fn(|i| self.physical[i] + self.offset[i]);
+            rack.lock().unwrap().update(&counters, &self.outputs, (0.3 * spu) as i64, c.axes[2].steps_per_unit as i64);
+        }
         Ok(Status {
             position: std::array::from_fn(|i| self.physical[i] + self.offset[i]),
             inputs: self.inputs(),

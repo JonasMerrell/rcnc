@@ -345,6 +345,12 @@ pub(crate) enum Step {
     MoveBy { axis: usize, by: f64, feed: f64, guarded: bool },
     /// Probe along one axis; an error if nothing is touched. `record` keeps the touch position.
     Probe { axis: usize, by: f64, feed: f64, record: bool },
+    /// Probe along one axis where touching nothing is an answer too: records the touch position, or
+    /// NaN if the move ended without one (the tool rack's "is the spindle empty" check).
+    Seek { axis: usize, by: f64, feed: f64 },
+    /// Move one axis to a machine position at exactly `feed`: not stopped by the probe input and not
+    /// slowed by the feed override (the tool rack's moves that follow a turning thread).
+    FeedTo { axis: usize, to: f64, feed: f64 },
     Then(Then),
     /// Wait this many seconds (spindle spin-up/down).
     Wait(f64),

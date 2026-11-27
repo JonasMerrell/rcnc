@@ -1,0 +1,638 @@
+//! Automatic tool change with a nut-spinner rack (RapidChange style): a row of pockets, each holding
+//! one ER collet nut with its collet and tool. A pocket stops the nut turning, and the spindle's own
+//! rotation screws the nut off (reverse) or on (forward). Tightening comes from the rotor's inertia
+//! meeting the pocket's stop (a "tap"), not from motor torque.
+//!
+//! This module holds the settings, what rcnc remembers about the rack (which tool is in the spindle,
+//! which pockets are full), and the geometry of a change as a list of moves, which the controller
+//! runs and the preview draws. The numbers come from the simulator in the DMC2 project
+//! (`atc-rapid/sim/REPORT.md`); see `docs/atc-nut-spinner.md` for setting it up.
+//!
+//! Heights are relative to a pocket's **seat**: the machine Z of the spindle at which a fully
+//! screwed-on nut's bottom face just rests on the pocket's floor.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::MachineConfig;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PocketKind {
+    /// A cutter: tightened with taps.
+    #[default]
+    Tool,
+    /// The touch probe: threaded on gently, no taps, and a slower release.
+    Probe,
+}
+
+/// One pocket of the rack and the tool that lives in it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Pocket {
+    /// The tool number that lives here.
+    pub tool: u32,
+    /// Machine X and Y of the pocket's axis.
+    pub x: f64,
+    pub y: f64,
+    /// Machine Z of the spindle with a fully screwed-on nut resting on the pocket's floor.
+    pub seat_z: f64,
+    pub kind: PocketKind,
+}
+
+impl Default for Pocket {
+    fn default() -> Self {
+        Pocket { tool: 0, x: 0.0, y: 0.0, seat_z: 0.0, kind: PocketKind::Tool }
+    }
+}
+
+/// Speeds for one kind of pocket.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Recipe {
+    /// Forward rpm while the nut threads on.
+    pub start_rpm: f64,
+    /// Forward rpm of the tightening taps.
+    pub load_rpm: f64,
+    /// Reverse rpm of the release.
+    pub unload_rpm: f64,
+    /// Tightening taps after the nut has threaded on.
+    pub taps: u32,
+}
+
+impl Default for Recipe {
+    fn default() -> Self {
+        // Simulation: 17 / 24 / 34 N·m (5 / 50 / 95 %) on an ER20 nut with this spindle.
+        Recipe { start_rpm: 600.0, load_rpm: 1500.0, unload_rpm: 1800.0, taps: 2 }
+    }
+}
+
+/// The automatic tool change. Off until a rack is set up.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AtcSettings {
+    /// M6 changes tools in the rack by itself when both tools have a pocket.
+    pub enabled: bool,
+    pub pockets: Vec<Pocket>,
+    /// Lowest machine Z to travel to, from and along the rack at (Z is raised to it, never lowered).
+    /// It must carry the longest tool over the rack: see `needed_clearance`.
+    pub clearance_z: f64,
+    /// The longest a tool (or the probe) sticks out below the nut, for the clearance check.
+    pub max_stickout: f64,
+    /// Where the spindle comes in from, relative to a pocket's Y (signed, mm): it first goes to the
+    /// pocket's X at this Y offset, then feeds in along Y. The rack's lid is opened by this move.
+    pub approach_dy: f64,
+    /// Feed of that last move in along Y and back out, mm/min.
+    pub lid_feed: f64,
+    /// Feed of the move down over a pocket, mm/min.
+    pub approach_feed: f64,
+    /// Thread pitch of the collet nut, mm (ER20: 1.5).
+    pub pitch: f64,
+    /// From the threads first touching to the nut fully on, mm (turns x pitch).
+    pub thread_length: f64,
+    /// The spindle starts this far above the point where the threads touch.
+    pub thread_start_gap: f64,
+    /// Threading on ends this far below the seat (the nut pressed into the pocket's sprung floor).
+    pub engage_depth: f64,
+    /// How far the pocket's lock stands above its floor.
+    pub lock_height: f64,
+    /// A tap (and the release) brings the nut's bottom this far below the top of the lock.
+    pub tap_below_top: f64,
+    /// Lift between taps, from the tap height.
+    pub tap_retract: f64,
+    /// Lift straight after the release, from the tap height, while the nut unscrews.
+    pub unload_lift: f64,
+    /// Z feed while a nut threads on or off, as a share of pitch x rpm. Under 1: the spindle
+    /// follows a little slower than the thread moves the nut.
+    pub feed_ratio: f64,
+    /// Speeds for cutters and for the touch probe.
+    pub tool: Recipe,
+    pub probe: Recipe,
+    /// Wait at the top of a tap for the rotor to get back to speed, seconds.
+    pub tap_top_dwell: f64,
+    /// Wait at the bottom of a tap and after threading on, seconds.
+    pub tap_bottom_dwell: f64,
+    /// Wait after the release lift, seconds.
+    pub unload_dwell: f64,
+    /// Wait for the spindle to reach a change speed from rest, seconds (the VFD's ramp to ~2000 rpm).
+    pub spin_up: f64,
+    /// Wait for the spindle to stop from a change speed, seconds.
+    pub spin_down: f64,
+    /// No change speed may be set above this (the pocket's lock is damaged by faster hits).
+    pub max_rpm: f64,
+    /// After a drop-off, check on the tool setter that the spindle is empty.
+    pub verify_dropoff: bool,
+    /// That check searches this far below where the tool's tip touched when it was picked up.
+    pub empty_check_depth: f64,
+    /// Drop-offs tried again when the check still finds the tool.
+    pub retries: u32,
+    /// A tool whose length differs this much from its last pickup is reported (mm).
+    pub length_change_warning: f64,
+    /// Stop a change if the spindle is not heard near the commanded speed just before a release or
+    /// a tap (needs the vibration transducer to hear ~1500 rpm: off until that is confirmed).
+    pub heard_rpm_check: bool,
+}
+
+impl Default for AtcSettings {
+    fn default() -> Self {
+        AtcSettings {
+            enabled: false,
+            pockets: Vec::new(),
+            clearance_z: 0.0,
+            max_stickout: 35.0,
+            approach_dy: -45.0,
+            lid_feed: 1500.0,
+            approach_feed: 1500.0,
+            pitch: 1.5,
+            thread_length: 9.0,
+            thread_start_gap: 1.0,
+            engage_depth: 0.5,
+            lock_height: 8.0,
+            tap_below_top: 2.5,
+            tap_retract: 5.0,
+            unload_lift: 13.0,
+            feed_ratio: 0.75,
+            tool: Recipe::default(),
+            // No taps: ~6.5 N·m holds a probe, and its electronics see a 600 rpm seat, not 1500 rpm hits.
+            probe: Recipe { start_rpm: 600.0, load_rpm: 600.0, unload_rpm: 1000.0, taps: 0 },
+            tap_top_dwell: 0.25,
+            tap_bottom_dwell: 0.1,
+            unload_dwell: 0.15,
+            spin_up: 1.5,
+            spin_down: 2.0,
+            max_rpm: 2000.0,
+            verify_dropoff: true,
+            empty_check_depth: 4.0,
+            retries: 1,
+            length_change_warning: 1.0,
+            heard_rpm_check: false,
+        }
+    }
+}
+
+/// The Z heights of one pocket's change, machine coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Levels {
+    /// Threads `thread_start_gap` apart: where a pickup starts the spindle.
+    pub thread_start: f64,
+    /// End of threading on.
+    pub seated: f64,
+    /// Bottom of a tap and of the release.
+    pub tap: f64,
+    /// Top of a tap; where a drop-off starts the spindle.
+    pub above_lock: f64,
+    /// End of the release lift.
+    pub released: f64,
+}
+
+impl AtcSettings {
+    pub fn pocket(&self, tool: u32) -> Option<&Pocket> {
+        if tool == 0 {
+            return None;
+        }
+        self.pockets.iter().find(|p| p.tool == tool)
+    }
+
+    pub fn recipe(&self, kind: PocketKind) -> &Recipe {
+        match kind {
+            PocketKind::Tool => &self.tool,
+            PocketKind::Probe => &self.probe,
+        }
+    }
+
+    pub fn levels(&self, p: &Pocket) -> Levels {
+        let tap = p.seat_z + self.lock_height - self.tap_below_top;
+        Levels {
+            thread_start: p.seat_z + self.thread_length + self.thread_start_gap,
+            seated: p.seat_z - self.engage_depth,
+            tap,
+            above_lock: tap + self.tap_retract,
+            released: tap + self.unload_lift,
+        }
+    }
+
+    /// Z feed (mm/min) that follows a thread turning at `rpm`.
+    pub fn thread_feed(&self, rpm: f64) -> f64 {
+        self.feed_ratio * self.pitch * rpm
+    }
+
+    /// The lowest travel Z that carries the longest tool over every pocket's lock.
+    pub fn needed_clearance(&self) -> Option<f64> {
+        self.pockets.iter().map(|p| p.seat_z + self.lock_height + self.max_stickout + 3.0).reduce(f64::max)
+    }
+
+    /// Why these settings can't be used, if they can't. Only checked when the changer is on.
+    pub fn validate(&self, config: &MachineConfig) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let positive = |name: &str, v: f64| if v.is_finite() && v > 0.0 { Ok(()) } else { Err(format!("tool rack: {name} must be more than 0")) };
+        if self.pockets.is_empty() {
+            return Err("tool rack: it is on but has no pockets".into());
+        }
+        let mut seen = BTreeSet::new();
+        for p in &self.pockets {
+            if p.tool == 0 {
+                return Err("tool rack: a pocket has no tool number".into());
+            }
+            if !seen.insert(p.tool) {
+                return Err(format!("tool rack: T{} has two pockets", p.tool));
+            }
+            if ![p.x, p.y, p.seat_z].iter().all(|v| v.is_finite()) {
+                return Err(format!("tool rack: T{}'s pocket position is not a number", p.tool));
+            }
+        }
+        for (name, v) in [
+            ("thread pitch", self.pitch),
+            ("thread length", self.thread_length),
+            ("lock height", self.lock_height),
+            ("tap lift", self.tap_retract),
+            ("release lift", self.unload_lift),
+            ("lid feed", self.lid_feed),
+            ("approach feed", self.approach_feed),
+            ("top speed", self.max_rpm),
+        ] {
+            positive(name, v)?;
+        }
+        if !(self.thread_start_gap >= 0.0 && self.engage_depth >= 0.0 && self.tap_below_top > 0.0) {
+            return Err("tool rack: the thread start gap and engage depth can't be negative, and a tap must reach into the lock".into());
+        }
+        if self.tap_below_top >= self.lock_height {
+            return Err("tool rack: a tap may not reach the pocket's floor (tap depth below the lock's top must be less than the lock height)".into());
+        }
+        if self.tap_retract <= self.tap_below_top {
+            return Err("tool rack: the lift between taps must clear the lock (more than the tap's depth below its top)".into());
+        }
+        if self.unload_lift < self.thread_length {
+            return Err("tool rack: the release lift must be at least the thread length, or the nut is still on when the spindle leaves".into());
+        }
+        if !(0.3..=1.0).contains(&self.feed_ratio) {
+            return Err("tool rack: the thread feed share must be between 0.3 and 1 (over 1 the spindle outruns the nut)".into());
+        }
+        for (what, r) in [("cutter", &self.tool), ("probe", &self.probe)] {
+            for (name, rpm) in [("thread-on", r.start_rpm), ("tap", r.load_rpm), ("release", r.unload_rpm)] {
+                if !(rpm.is_finite() && rpm >= 100.0) {
+                    return Err(format!("tool rack: the {what} {name} speed must be at least 100 rpm"));
+                }
+                if rpm > self.max_rpm {
+                    return Err(format!("tool rack: the {what} {name} speed {rpm:.0} rpm is over the rack's top speed {:.0}", self.max_rpm));
+                }
+            }
+            if r.taps > 5 {
+                return Err(format!("tool rack: {} taps is more than 5 (more only wear the pocket)", r.taps));
+            }
+        }
+        for v in [self.tap_top_dwell, self.tap_bottom_dwell, self.unload_dwell, self.spin_up, self.spin_down] {
+            if !(v >= 0.0) {
+                return Err("tool rack: waits can't be negative".into());
+            }
+        }
+        if !config.spindle_reversible {
+            return Err("tool rack: the release needs the spindle to run in reverse; wire the reverse output and tick \"Spindle can run in reverse\"".into());
+        }
+        if self.pockets.iter().any(|p| p.kind == PocketKind::Probe) && config.probing.probe_tool != 0 {
+            if let Some(p) = self.pockets.iter().find(|p| (p.kind == PocketKind::Probe) != (p.tool == config.probing.probe_tool)) {
+                return Err(format!("tool rack: T{}'s pocket kind doesn't match the touch probe's tool number T{}", p.tool, config.probing.probe_tool));
+            }
+        }
+        // The approach point may not be past a home switch (a wrong sign of the approach offset).
+        let y = &config.axes[1];
+        for p in &self.pockets {
+            let a = p.y + self.approach_dy;
+            if (y.home_positive && (a > y.home_position || p.y > y.home_position)) || (!y.home_positive && (a < y.home_position || p.y < y.home_position)) {
+                return Err(format!("tool rack: T{}'s pocket or its approach point (Y {a:.1}) is past the Y home switch; check the approach offset's sign", p.tool));
+            }
+            if config.soft_limits {
+                let l = self.levels(p);
+                for pos in [[p.x, a, self.clearance_z], [p.x, p.y, l.seated]] {
+                    if let Some(i) = (0..3).find(|&i| pos[i] < config.axes[i].soft_min - 1e-6 || pos[i] > config.axes[i].soft_max + 1e-6) {
+                        return Err(format!("tool rack: T{}'s pocket is outside the {} soft limits", p.tool, gcode::AXIS_LETTERS[i]));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What rcnc remembers about the rack between runs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AtcState {
+    /// The tool in the spindle when rcnc last knew (0: not known).
+    pub spindle_tool: u32,
+    /// The spindle is known to hold nothing (no nut on it).
+    pub spindle_empty: bool,
+    /// Tools that are in their pockets.
+    pub in_pocket: BTreeSet<u32>,
+    /// Machine Z each tool's tip touched the setter at, at its last pickup.
+    pub setter_hit: BTreeMap<u32, f64>,
+}
+
+/// What M6 does with the rack.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Decision {
+    /// Put `drop` away (if any), then fetch `pick` (if any).
+    Auto { drop: Option<u32>, pick: Option<u32> },
+    /// Change by hand as before; why, if it's worth saying.
+    Manual(Option<String>),
+    /// Nothing can be done safely.
+    Refuse(String),
+}
+
+/// Decide how to change from the tool in the spindle (`loaded`, 0: not known) to `to` (0: none).
+pub fn decide(s: &AtcSettings, state: &AtcState, loaded: u32, to: u32) -> Decision {
+    if !s.enabled {
+        return Decision::Manual(None);
+    }
+    let empty = state.spindle_empty && loaded == 0;
+    let want = s.pocket(to);
+    let have = s.pocket(loaded);
+    if to == 0 {
+        return match have {
+            Some(_) if state.in_pocket.contains(&loaded) => Decision::Refuse(format!("T{loaded}'s pocket is marked full, so T{loaded} can't be put away; correct the rack on the Tools page")),
+            Some(_) => Decision::Auto { drop: Some(loaded), pick: None },
+            None if empty => Decision::Manual(None),
+            None => Decision::Manual(Some("the tool in the spindle has no pocket: take it out by hand".into())),
+        };
+    }
+    let Some(_) = want else {
+        return Decision::Manual(Some(format!("T{to} has no pocket in the rack: change by hand")));
+    };
+    if !state.in_pocket.contains(&to) {
+        return Decision::Manual(Some(format!("T{to} is not in its pocket (the rack has it marked empty): load it by hand, or correct the rack on the Tools page")));
+    }
+    if empty {
+        return Decision::Auto { drop: None, pick: Some(to) };
+    }
+    if loaded == 0 {
+        return Decision::Manual(Some("rcnc doesn't know what is in the spindle: change by hand this once, or say what's in it on the Tools page".into()));
+    }
+    match have {
+        None => Decision::Manual(Some(format!("T{loaded} (in the spindle) has no pocket: change by hand"))),
+        Some(_) if state.in_pocket.contains(&loaded) => Decision::Refuse(format!(
+            "T{loaded} is in the spindle but its pocket is marked full; correct the rack on the Tools page before changing tools"
+        )),
+        Some(_) => Decision::Auto { drop: Some(loaded), pick: Some(to) },
+    }
+}
+
+/// The tool changes a program asks for, in order: (line, 0-based; tool). A plain reading of the
+/// text (the T word on the M6 line, or the last one before it), good enough to check a program
+/// before it starts; subprograms and macros are not followed.
+pub fn tool_changes(text: &str) -> Vec<(usize, u32)> {
+    let mut out = Vec::new();
+    let mut selected: Option<u32> = None;
+    for (n, line) in text.lines().enumerate() {
+        // drop comments
+        let mut code = String::new();
+        let mut depth = 0;
+        for ch in line.chars() {
+            match ch {
+                ';' if depth == 0 => break,
+                '(' => depth += 1,
+                ')' => depth = (depth - 1).max(0),
+                _ if depth == 0 => code.push(ch.to_ascii_uppercase()),
+                _ => {}
+            }
+        }
+        let bytes = code.as_bytes();
+        let mut m6 = false;
+        let mut i = 0;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if c == b'T' || c == b'M' {
+                let start = i + 1;
+                let mut j = start;
+                while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b' ') {
+                    j += 1;
+                }
+                let digits: String = code[start..j].chars().filter(|d| d.is_ascii_digit()).collect();
+                let followed_by_point = j < bytes.len() && bytes[j] == b'.';
+                if let (Ok(v), false) = (digits.parse::<u32>(), followed_by_point) {
+                    if c == b'T' {
+                        selected = Some(v);
+                    } else if v == 6 {
+                        m6 = true;
+                    }
+                }
+                i = j.max(start);
+            } else {
+                i += 1;
+            }
+        }
+        if let (true, Some(t)) = (m6, selected) {
+            out.push((n, t));
+        }
+    }
+    out
+}
+
+/// What a program's tool changes come to with the rack as it stands: how many the rack makes, and
+/// the ones left to do by hand (line, tool, why). An error if one of them would be refused.
+pub fn check_program(s: &AtcSettings, state: &AtcState, loaded: u32, changes: &[(usize, u32)]) -> Result<(usize, Vec<(usize, u32, String)>), String> {
+    let mut state = state.clone();
+    let mut loaded = loaded;
+    let (mut auto, mut hand) = (0, Vec::new());
+    for &(line, tool) in changes {
+        if tool != 0 && tool == loaded {
+            continue;
+        }
+        match decide(s, &state, loaded, tool) {
+            Decision::Auto { drop, pick } => {
+                if let Some(t) = drop {
+                    state.in_pocket.insert(t);
+                }
+                if let Some(t) = pick {
+                    state.in_pocket.remove(&t);
+                }
+                loaded = pick.unwrap_or(0);
+                state.spindle_empty = pick.is_none();
+                auto += 1;
+            }
+            Decision::Manual(why) => {
+                hand.push((line, tool, why.unwrap_or_default()));
+                loaded = tool;
+                state.spindle_empty = false;
+                state.in_pocket.remove(&tool);
+            }
+            Decision::Refuse(why) => return Err(format!("line {}: tool change to T{tool}: {why}", line + 1)),
+        }
+    }
+    Ok((auto, hand))
+}
+
+/// One move of a change, for the preview and for checking: machine X, Y, Z of its end.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanMove {
+    pub to: [f64; 3],
+    /// mm/min.
+    pub feed: f64,
+    /// The spindle's speed during the move: positive forward, negative reverse, 0 stopped.
+    pub rpm: f64,
+}
+
+/// The moves of a change from `start` (machine): to the rack at the clearance height, the drop-off,
+/// the pickup, and back up. Trips to the tool setter are not included. `travel_feed` in mm/min.
+pub fn plan(s: &AtcSettings, drop: Option<u32>, pick: Option<u32>, start: [f64; 3], travel_feed: f64) -> Vec<PlanMove> {
+    let mut out = Vec::new();
+    let mut pos = start;
+    let mut go = |axis: usize, to: f64, feed: f64, rpm: f64, out: &mut Vec<PlanMove>| {
+        if (pos[axis] - to).abs() > 1e-9 {
+            pos[axis] = to;
+            out.push(PlanMove { to: pos, feed, rpm });
+        }
+    };
+    let clear = s.clearance_z.max(start[2]);
+    go(2, clear, travel_feed, 0.0, &mut out);
+    if let Some(p) = drop.and_then(|t| s.pocket(t)) {
+        let l = s.levels(p);
+        let r = s.recipe(p.kind);
+        let f = s.thread_feed(r.unload_rpm);
+        go(0, p.x, travel_feed, 0.0, &mut out);
+        go(1, p.y + s.approach_dy, travel_feed, 0.0, &mut out);
+        go(1, p.y, s.lid_feed, 0.0, &mut out);
+        go(2, l.above_lock, s.approach_feed, 0.0, &mut out);
+        go(2, l.tap, f, -r.unload_rpm, &mut out);
+        go(2, l.released, f, -r.unload_rpm, &mut out);
+        go(2, clear, s.approach_feed, 0.0, &mut out);
+        go(1, p.y + s.approach_dy, s.lid_feed, 0.0, &mut out);
+    }
+    if let Some(p) = pick.and_then(|t| s.pocket(t)) {
+        let l = s.levels(p);
+        let r = s.recipe(p.kind);
+        go(0, p.x, travel_feed, 0.0, &mut out);
+        go(1, p.y + s.approach_dy, travel_feed, 0.0, &mut out);
+        go(1, p.y, s.lid_feed, 0.0, &mut out);
+        go(2, l.thread_start, s.approach_feed, 0.0, &mut out);
+        go(2, l.seated, s.thread_feed(r.start_rpm), r.start_rpm, &mut out);
+        for _ in 0..r.taps {
+            let f = s.thread_feed(r.load_rpm);
+            go(2, l.above_lock, f, r.load_rpm, &mut out);
+            go(2, l.tap, f, r.load_rpm, &mut out);
+        }
+        go(2, clear, s.approach_feed, 0.0, &mut out);
+        go(1, p.y + s.approach_dy, s.lid_feed, 0.0, &mut out);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(crate) fn rack() -> AtcSettings {
+        AtcSettings {
+            enabled: true,
+            clearance_z: 0.0,
+            pockets: vec![
+                Pocket { tool: 1, x: 100.0, y: 500.0, seat_z: -80.0, kind: PocketKind::Tool },
+                Pocket { tool: 2, x: 140.0, y: 500.0, seat_z: -80.0, kind: PocketKind::Tool },
+                Pocket { tool: 99, x: 60.0, y: 500.0, seat_z: -50.0, kind: PocketKind::Probe },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn levels_follow_the_simulated_sequence() {
+        let s = rack();
+        let l = s.levels(&s.pockets[0]);
+        assert_eq!(l.thread_start, -70.0);
+        assert_eq!(l.seated, -80.5);
+        assert_eq!(l.tap, -74.5);
+        assert_eq!(l.above_lock, -69.5);
+        assert_eq!(l.released, -61.5);
+        // 0.75 x 1.5 mm x rpm
+        assert_eq!(s.thread_feed(600.0), 675.0);
+        assert_eq!(s.thread_feed(1800.0), 2025.0);
+    }
+
+    #[test]
+    fn decides_between_the_rack_and_a_change_by_hand() {
+        let s = rack();
+        let mut st = AtcState { in_pocket: [1, 2, 99].into(), spindle_empty: true, ..Default::default() };
+        assert_eq!(decide(&s, &st, 0, 1), Decision::Auto { drop: None, pick: Some(1) });
+        st.in_pocket.remove(&1);
+        st.spindle_empty = false;
+        assert_eq!(decide(&s, &st, 1, 2), Decision::Auto { drop: Some(1), pick: Some(2) });
+        assert_eq!(decide(&s, &st, 1, 0), Decision::Auto { drop: Some(1), pick: None });
+        // a tool with no pocket, either way: by hand
+        assert!(matches!(decide(&s, &st, 1, 7), Decision::Manual(Some(_))));
+        assert!(matches!(decide(&s, &st, 7, 2), Decision::Manual(Some(_))));
+        // not known what's in the spindle: by hand
+        assert!(matches!(decide(&s, &st, 0, 2), Decision::Manual(Some(_))));
+        // the wanted tool isn't in its pocket
+        assert!(matches!(decide(&s, &st, 2, 1), Decision::Manual(Some(_))));
+        // its own pocket is marked full: something is wrong, don't drive a nut onto a nut
+        st.in_pocket.insert(1);
+        assert!(matches!(decide(&s, &st, 1, 2), Decision::Refuse(_)));
+        let off = AtcSettings { enabled: false, ..rack() };
+        assert_eq!(decide(&off, &st, 1, 2), Decision::Manual(None));
+    }
+
+    #[test]
+    fn a_plan_never_moves_sideways_below_the_clearance_height() {
+        let s = rack();
+        let moves = plan(&s, Some(1), Some(2), [10.0, 300.0, -40.0], 3000.0);
+        let mut pos = [10.0, 300.0, -40.0];
+        for m in &moves {
+            let sideways = m.to[0] != pos[0] || m.to[1] != pos[1];
+            if sideways {
+                assert!(pos[2] >= s.clearance_z - 1e-9 && m.to[2] == pos[2], "sideways at Z {}", pos[2]);
+            }
+            // the spindle only turns while moving in Z over a pocket
+            if m.rpm != 0.0 {
+                assert!(!sideways);
+            }
+            pos = m.to;
+        }
+        // reverse over pocket 1, forward over pocket 2
+        assert!(moves.iter().any(|m| m.rpm < 0.0 && m.to[0] == 100.0));
+        assert!(moves.iter().any(|m| m.rpm > 0.0 && m.to[0] == 140.0));
+        assert!(!moves.iter().any(|m| m.rpm < 0.0 && m.to[0] == 140.0));
+        // two taps: three forward descents
+        assert_eq!(moves.iter().filter(|m| m.rpm > 0.0 && m.to[2] < -70.0).count(), 3);
+    }
+
+    #[test]
+    fn reads_a_programs_tool_changes_and_checks_them_against_the_rack() {
+        let text = "(T9 is in a comment M6)\nT1 M6\nG1 X5 F100 ; T8 M6\nT2\nM06\nG0 X1.6 M3\nM6 T7\nt1 m6\nM60\nT0 M6";
+        let changes = tool_changes(text);
+        assert_eq!(changes, [(1, 1), (4, 2), (6, 7), (7, 1), (9, 0)]);
+        let s = rack();
+        let st = AtcState { in_pocket: [1, 2, 99].into(), spindle_empty: true, ..Default::default() };
+        let (auto, hand) = check_program(&s, &st, 0, &changes).unwrap();
+        // T1 and T2 by the rack; T7 has no pocket; back to T1 by hand because T7 can't be put away;
+        // T0 puts T1 away
+        assert_eq!(auto, 3);
+        assert_eq!(hand.iter().map(|h| (h.0, h.1)).collect::<Vec<_>>(), [(6, 7), (7, 1)]);
+        // T1 both in the spindle and marked in its pocket: refused before the program starts
+        let bad = AtcState { in_pocket: [1, 2].into(), ..Default::default() };
+        assert!(check_program(&s, &bad, 1, &changes[1..]).unwrap_err().contains("line 5"));
+    }
+
+    #[test]
+    fn settings_are_checked() {
+        let mut c = MachineConfig::dmc2();
+        c.spindle_reversible = true;
+        let s = rack();
+        s.validate(&c).unwrap();
+        let mut bad = s.clone();
+        bad.tool.load_rpm = 2500.0;
+        assert!(bad.validate(&c).unwrap_err().contains("top speed"));
+        let mut bad = s.clone();
+        bad.approach_dy = 45.0;
+        assert!(bad.validate(&c).unwrap_err().contains("home switch"));
+        let mut bad = s.clone();
+        bad.pockets[1].tool = 1;
+        assert!(bad.validate(&c).unwrap_err().contains("two pockets"));
+        let mut bad = s.clone();
+        bad.feed_ratio = 1.2;
+        assert!(bad.validate(&c).is_err());
+        c.spindle_reversible = false;
+        assert!(s.validate(&c).unwrap_err().contains("reverse"));
+        // off: nothing is checked
+        AtcSettings::default().validate(&c).unwrap();
+    }
+}

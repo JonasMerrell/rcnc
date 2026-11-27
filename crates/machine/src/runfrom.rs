@@ -292,6 +292,18 @@ pub struct Setup {
     pub macros: std::collections::HashMap<u32, String>,
     pub machine: Axes,
     pub spindle_reversible: bool,
+    /// The tool rack, when it is on.
+    pub rack: Option<RackSetup>,
+}
+
+/// The tool rack as the controller knows it, so the preview can follow a program's tool changes.
+#[derive(Debug, Clone)]
+pub struct RackSetup {
+    pub settings: crate::AtcSettings,
+    pub state: crate::AtcState,
+    /// The tool in the spindle (0: not known).
+    pub loaded: u32,
+    pub travel_feed: f64,
 }
 
 impl Setup {
@@ -305,6 +317,12 @@ impl Setup {
             macros: (*s.macros).clone(),
             machine: s.machine,
             spindle_reversible: s.spindle_reversible,
+            rack: s.config.atc.enabled.then(|| RackSetup {
+                settings: s.config.atc.clone(),
+                state: s.atc.clone(),
+                loaded: s.loaded_tool,
+                travel_feed: s.config.probing.travel_feed,
+            }),
         }
     }
 

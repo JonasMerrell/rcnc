@@ -44,11 +44,11 @@ pub(super) struct SettingsDraft {
     pub probe_tools: Option<String>,
 }
 
-fn num(ui: &mut egui::Ui, v: &mut f64, speed: f64, suffix: &str) -> bool {
+pub(super) fn num(ui: &mut egui::Ui, v: &mut f64, speed: f64, suffix: &str) -> bool {
     ui.add(DragValue::new(v).speed(speed).max_decimals(4).suffix(suffix)).changed()
 }
 
-fn labelled(ui: &mut egui::Ui, label: &str, v: &mut f64, speed: f64, suffix: &str) -> bool {
+pub(super) fn labelled(ui: &mut egui::Ui, label: &str, v: &mut f64, speed: f64, suffix: &str) -> bool {
     ui.label(RichText::new(label).color(MUTED));
     let changed = num(ui, v, speed, suffix);
     ui.end_row();
@@ -198,6 +198,8 @@ impl App {
             }
             ui.add_space(12.0);
             self.tool_change_settings(ui);
+            ui.add_space(12.0);
+            self.tool_rack_settings(ui);
             ui.add_space(12.0);
             self.wash_down_settings(ui);
         });
