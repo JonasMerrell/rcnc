@@ -462,6 +462,10 @@ mod tests {
         let config = MachineConfig::dmc2();
         sim.connect(&config).unwrap();
         let z_home = config.axes[2].home_input.unwrap();
+        // Off every switch: the inputs display reads every configured input clear.
+        let rows = config.input_rows(sim.poll(&Outputs::default()).unwrap().inputs);
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().all(|r| !r.active), "{rows:?}");
         sim.axis_move(&AxisMove {
             axis: 2,
             positive: true,
@@ -480,5 +484,9 @@ mod tests {
         let s = sim.poll(&Outputs::default()).unwrap();
         assert!(s.idle);
         assert!(z_home.is_active(s.inputs));
+        // ...and now Z home, only, as active, its active-low pin low.
+        let active: Vec<_> = config.input_rows(s.inputs).into_iter().filter(|r| r.active).collect();
+        assert_eq!(active.len(), 1);
+        assert_eq!((active[0].name.as_str(), active[0].input.pin, active[0].high), ("Z home", 15, false));
     }
 }

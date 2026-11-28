@@ -20,6 +20,23 @@ impl Input {
         let high = inputs & (1 << self.pin) != 0;
         high != self.active_low
     }
+
+    /// The pin's raw electrical level in the board's input bitmap.
+    pub fn is_high(&self, inputs: u32) -> bool {
+        inputs & (1 << self.pin) != 0
+    }
+}
+
+/// Board pins the BlueSkyT reports in its input bitmap.
+pub const BOARD_INPUT_PINS: std::ops::RangeInclusive<u8> = 10..=25;
+
+/// One configured input, for showing its live state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InputRow {
+    pub name: String,
+    pub input: Input,
+    pub high: bool,
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -211,6 +228,29 @@ impl Default for MachineConfig {
 }
 
 impl MachineConfig {
+    /// Every configured input (home switches, probe/setter, E-stop) and its
+    /// state in the board's input bitmap `inputs`. Read-only: nothing here moves.
+    pub fn input_rows(&self, inputs: u32) -> Vec<InputRow> {
+        let mut named: Vec<(String, Input)> = self
+            .axes
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.enabled)
+            .filter_map(|(i, a)| a.home_input.map(|h| (format!("{} home", gcode::AXIS_LETTERS[i]), h)))
+            .collect();
+        named.extend(self.probe.map(|p| ("Probe / tool setter".to_string(), p)));
+        named.extend(self.estop.map(|e| ("E-stop".to_string(), e)));
+        named
+            .into_iter()
+            .map(|(name, input)| InputRow {
+                name,
+                input,
+                high: input.is_high(inputs),
+                active: input.is_active(inputs),
+            })
+            .collect()
+    }
+
     /// Shariff DMC2, as configured in Jonas's Mach3 profile (DMC2.xml) and
     /// confirmed by USB capture.
     pub fn dmc2() -> Self {
@@ -450,6 +490,30 @@ impl MachineConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_rows_dmc2() {
+        let c = MachineConfig::dmc2();
+        // At rest on the DMC2: X (active high) low, Y/Z/probe/E-stop (active low) high.
+        let rest = (1 << 13) | (1 << 15) | (1 << 11) | (1 << 10);
+        let rows = c.input_rows(rest);
+        let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["X home", "Y home", "Z home", "Probe / tool setter", "E-stop"]);
+        assert!(rows.iter().all(|r| !r.active), "{rows:?}");
+        let x = &rows[0];
+        assert_eq!((x.input.pin, x.input.active_low, x.high), (12, false, false));
+        // X switch closes: pin 12 goes high and X reads active, nothing else changes.
+        let rows = c.input_rows(rest | (1 << 12));
+        assert!(rows[0].high && rows[0].active);
+        assert!(rows[1..].iter().all(|r| !r.active));
+        // Z switch closes: its active-low pin drops.
+        let rows = c.input_rows(rest & !(1 << 15));
+        assert!(!rows[2].high && rows[2].active);
+        // A disabled axis's home input isn't listed.
+        let mut c = c;
+        c.axes[0].enabled = false;
+        assert_eq!(c.input_rows(rest)[0].name, "Y home");
+    }
 
     #[test]
     fn input_levels() {
