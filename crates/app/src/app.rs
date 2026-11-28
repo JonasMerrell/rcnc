@@ -14,6 +14,7 @@ use crate::sheet::{self, Sheets, SheetView};
 
 pub mod ears;
 mod findstock;
+mod inputs;
 mod pages;
 mod shims;
 mod toolchange;
@@ -95,6 +96,9 @@ pub struct App {
     accept_confirm: bool,
     /// The message log window is open.
     log_open: bool,
+    /// The Inputs window is open.
+    inputs_open: bool,
+    input_changes: inputs::InputChanges,
     /// Stock size for Find stock started from the Probe page.
     fs_size: [f64; 3],
     /// Find stock from the Probe page: the fixed jaw it lies against, from the
@@ -177,6 +181,8 @@ impl App {
             fs_step: 1.0,
             accept_confirm: false,
             log_open: false,
+            inputs_open: false,
+            input_changes: Default::default(),
             fs_size: [39.0, 20.0, 77.0],
             fs_vise: None,
             air_lift: 25.0,
@@ -551,6 +557,7 @@ impl eframe::App for App {
         self.find_stock_window(ctx);
         self.probe_retry_window(ctx);
         self.log_window(ctx);
+        self.inputs_window(ctx);
         self.calibrate_window(ctx);
         self.probe_cal_window(ctx);
         self.find_vise_window(ctx);
@@ -722,7 +729,7 @@ impl App {
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
-        let s = &self.snap;
+        let s = self.snap.clone();
         ui.horizontal(|ui| {
             let (label, color) = match s.mode {
                 Mode::Disconnected => ("DISCONNECTED", MUTED),
@@ -795,6 +802,8 @@ impl App {
                     .size(13.0),
                 );
             }
+            ui.add_space(6.0);
+            self.inputs_button(ui);
             ui.add_space(12.0);
             pill(ui, &format!("G{}", 54 + s.coord_system));
             if s.rotation != 0.0 {
