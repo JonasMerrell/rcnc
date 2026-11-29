@@ -1,6 +1,8 @@
-//! The monitor's web server: GET only, a page and JSON. It has nothing that can move the machine, start or
-//! stop a program or change a setting: it never sees the controller, only the live view the monitor
-//! thread renders and the journals on disk. A request reads those and nothing else.
+//! The monitor's web server: a page and JSON, and file uploads. It has nothing that can move the machine,
+//! load, start or stop a program or change a setting: it never sees the controller, only the live view the
+//! monitor thread renders and the journals on disk. Every request but one only reads those. The one that
+//! writes, `POST /api/uploads/<name>`, saves a new file into the upload folder ([`uploads`]) and tells the
+//! window it came; opening it is done at the machine.
 //!
 //! **Never in the controller's way.** Each connection gets a thread of its own (at most
 //! [`MAX_CONNECTIONS`]; more are closed at once), with read and write timeouts, so a client that stalls,
@@ -17,6 +19,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
+use crate::uploads::{self, Folder, Uploaded};
 use crate::{journal, report, toolpath};
 
 pub const MAX_CONNECTIONS: usize = 32;
@@ -24,7 +27,8 @@ pub const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADER: usize = 16 << 10;
 const PAGE: &str = include_str!("../assets/index.html");
 
-/// Every route, for the read-only check: all GET (HEAD answers the same without the body).
+/// Every route, for the method check. GET routes answer HEAD the same without the body. The one POST
+/// only adds a file to the upload folder.
 pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/"),
     ("GET", "/api/live"),
@@ -33,7 +37,14 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/runs/<id>/toolpath"),
     ("GET", "/api/runs/<id>/journal"),
     ("GET", "/api/runs/<id>/program"),
+    ("GET", "/api/uploads"),
+    ("GET", "/api/uploads/<name>"),
+    ("POST", "/api/uploads/<name>"),
 ];
+
+/// The header an upload must carry. A page on another site can't add it without the browser asking this
+/// server first (a CORS preflight, which is refused), so a page elsewhere can't upload with the cookie.
+pub const UPLOAD_HEADER: &str = "X-Rcnc-Upload";
 
 /// What the server reads: the live view and the token (both kept current by the monitor thread), and
 /// the journals' folder.
@@ -41,17 +52,23 @@ pub struct Shared {
     pub live: Mutex<Arc<String>>,
     pub token: RwLock<String>,
     pub runs_dir: Option<PathBuf>,
+    /// The upload folder (None: uploads are off).
+    pub uploads: Option<Folder>,
+    /// Uploads the window hasn't been told about yet.
+    uploaded: Mutex<Vec<Uploaded>>,
     /// The last toolpaths built, by run.
     toolpaths: Mutex<Vec<(String, Arc<String>)>>,
     active: AtomicUsize,
 }
 
 impl Shared {
-    pub fn new(token: &str, runs_dir: Option<PathBuf>) -> Arc<Shared> {
+    pub fn new(token: &str, runs_dir: Option<PathBuf>, uploads: Option<PathBuf>) -> Arc<Shared> {
         Arc::new(Shared {
             live: Mutex::new(Arc::new("{}".into())),
             token: RwLock::new(token.into()),
             runs_dir,
+            uploads: uploads.map(Folder::new),
+            uploaded: Mutex::new(vec![]),
             toolpaths: Mutex::new(vec![]),
             active: AtomicUsize::new(0),
         })
@@ -82,6 +99,14 @@ impl Shared {
 
     pub fn connections(&self) -> usize {
         self.active.load(Ordering::SeqCst)
+    }
+
+    /// The uploads since the last call (for the window, which shows them to open).
+    pub fn take_uploaded(&self) -> Vec<Uploaded> {
+        match self.uploaded.try_lock() {
+            Ok(mut u) => std::mem::take(&mut *u),
+            Err(_) => vec![],
+        }
     }
 }
 
@@ -122,6 +147,8 @@ pub struct Request {
     pub path: String,
     pub query: String,
     pub headers: Vec<(String, String)>,
+    /// Who sent it: the client's address, and the one a proxy says it forwarded for.
+    pub peer: String,
 }
 
 impl Request {
@@ -130,17 +157,24 @@ impl Request {
     }
 }
 
-fn read_request(stream: &TcpStream) -> std::io::Result<Request> {
-    let mut reader = BufReader::new(stream.take(MAX_HEADER as u64));
+/// The request line and headers (at most [`MAX_HEADER`] bytes of them); the body, if any, is left in
+/// `reader`.
+fn read_request<R: BufRead>(reader: &mut R, peer: String) -> std::io::Result<Request> {
+    let mut left = MAX_HEADER as u64;
+    let mut read_line = |out: &mut String| -> std::io::Result<usize> {
+        let n = reader.by_ref().take(left).read_line(out)?;
+        left -= n as u64;
+        Ok(n)
+    };
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    read_line(&mut line)?;
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("/").to_string();
     let mut headers = vec![];
     loop {
         let mut h = String::new();
-        if reader.read_line(&mut h)? == 0 {
+        if read_line(&mut h)? == 0 {
             break;
         }
         let h = h.trim_end();
@@ -155,7 +189,11 @@ fn read_request(stream: &TcpStream) -> std::io::Result<Request> {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (target, String::new()),
     };
-    Ok(Request { method, path, query, headers })
+    let mut req = Request { method, path, query, headers, peer };
+    if let Some(f) = req.header("X-Forwarded-For").map(|f| f.chars().filter(|c| !c.is_control()).take(100).collect::<String>()) {
+        req.peer = format!("{} (for {f})", req.peer);
+    }
+    Ok(req)
 }
 
 pub struct Response {
@@ -192,19 +230,40 @@ fn json_body(v: serde_json::Value) -> Response {
 }
 
 fn handle(stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
-    let req = read_request(&stream)?;
-    let resp = respond(&req, shared);
-    write_response(stream, &req, resp)
+    let peer = stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
+    let mut reader = BufReader::new(&stream);
+    let req = read_request(&mut reader, peer)?;
+    // curl and others wait for a go-ahead before sending a big body
+    if is_upload(&req) && req.header("Expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue")) && upload_check(&req, shared).is_ok() {
+        (&stream).write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+    }
+    let resp = answer(&req, shared, &mut reader);
+    write_response(&stream, &req, resp)
 }
 
-fn write_response(mut stream: TcpStream, req: &Request, resp: Response) -> std::io::Result<()> {
+/// The answer to one request, `body` what follows its headers (read only by an upload).
+pub fn answer(req: &Request, shared: &Shared, body: &mut dyn Read) -> Response {
+    if is_upload(req) {
+        upload(req, shared, body)
+    } else {
+        respond(req, shared)
+    }
+}
+
+fn write_response(mut stream: &TcpStream, req: &Request, resp: Response) -> std::io::Result<()> {
     let reason = match resp.status {
         200 => "OK",
+        201 => "Created",
         302 => "Found",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        411 => "Length Required",
+        413 => "Content Too Large",
+        507 => "Insufficient Storage",
         _ => "Error",
     };
     let body = resp.body.bytes();
@@ -225,11 +284,64 @@ fn write_response(mut stream: TcpStream, req: &Request, resp: Response) -> std::
     stream.flush()
 }
 
-/// The answer to one request. Pure: reads `shared` and the journals' folder, changes nothing.
+fn is_upload(req: &Request) -> bool {
+    req.method == "POST" && req.path.starts_with("/api/uploads/")
+}
+
+/// Whether an upload may be read in, from its headers alone: on, signed in, the header, a length.
+fn upload_check(req: &Request, shared: &Shared) -> Result<(String, u64), Response> {
+    let Some(folder) = &shared.uploads else { return Err(text(403, "uploads are off (rcnc Settings: Remote monitor)")) };
+    let token = shared.token.read().map(|t| t.clone()).unwrap_or_default();
+    if !matches!(authorized(req, &token), Auth::Yes) {
+        return Err(unauthorized());
+    }
+    if req.header(UPLOAD_HEADER) != Some("1") {
+        return Err(text(403, &format!("an upload needs the header {UPLOAD_HEADER}: 1")));
+    }
+    if req.header("Transfer-Encoding").is_some() {
+        return Err(text(411, "send the file with a Content-Length, not chunked"));
+    }
+    let Some(len) = req.header("Content-Length").and_then(|l| l.trim().parse::<u64>().ok()) else { return Err(text(411, "an upload needs a Content-Length")) };
+    let name = path_decode(req.path.trim_start_matches("/api/uploads/"));
+    folder.check(&name, len).map_err(|uploads::Refused(status, m)| text(status, &m))?;
+    Ok((name, len))
+}
+
+/// `POST /api/uploads/<name>`, the body the file: save it as a new file in the upload folder.
+pub fn upload(req: &Request, shared: &Shared, body: &mut dyn Read) -> Response {
+    let (name, len) = match upload_check(req, shared) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(folder) = &shared.uploads else { return text(403, "uploads are off") };
+    match folder.save(&name, len, body, &req.peer) {
+        Ok(u) => {
+            let r = json!({"ok": true, "name": u.name, "bytes": u.bytes, "message": format!("Saved {} on the mill PC. Open it in rcnc at the machine.", u.name)});
+            if let Ok(mut q) = shared.uploaded.lock() {
+                q.push(u);
+                // the window takes them every frame; if it's gone, don't keep piling up
+                let cut = q.len().saturating_sub(100);
+                q.drain(..cut);
+            }
+            Response { status: 201, ..json_body(r) }
+        }
+        Err(uploads::Refused(status, m)) => text(status, &m),
+    }
+}
+
+fn unauthorized() -> Response {
+    let mut r = text(401, "rcnc monitor: the password is the monitor token (any user name)");
+    r.extra.push(("WWW-Authenticate", "Basic realm=\"rcnc monitor\", charset=\"UTF-8\"".into()));
+    r
+}
+
+/// The answer to any request but an upload. Reads `shared`, the journals and the upload folder, changes
+/// nothing.
 pub fn respond(req: &Request, shared: &Shared) -> Response {
     if req.method != "GET" && req.method != "HEAD" {
-        let mut r = text(405, "read-only: this monitor has no way to change anything on the machine");
-        r.extra.push(("Allow", "GET, HEAD".into()));
+        let upload_route = req.path.starts_with("/api/uploads/");
+        let mut r = text(405, if upload_route { "uploads are POST; files are read with GET" } else { "this monitor has no way to change anything on the machine" });
+        r.extra.push(("Allow", if upload_route { "GET, HEAD, POST" } else { "GET, HEAD" }.into()));
         return r;
     }
     let token = shared.token.read().map(|t| t.clone()).unwrap_or_default();
@@ -242,11 +354,7 @@ pub fn respond(req: &Request, shared: &Shared) -> Response {
             r.extra.push(("Set-Cookie", format!("rcnc_monitor={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000")));
             return r;
         }
-        Auth::No => {
-            let mut r = text(401, "rcnc monitor: the password is the monitor token (any user name)");
-            r.extra.push(("WWW-Authenticate", "Basic realm=\"rcnc monitor\", charset=\"UTF-8\"".into()));
-            return r;
-        }
+        Auth::No => return unauthorized(),
     }
     let path = req.path.trim_end_matches('/');
     match path {
@@ -256,10 +364,35 @@ pub fn respond(req: &Request, shared: &Shared) -> Response {
             Some(d) => json_body(json!({"runs": report::list(d)})),
             None => json_body(json!({"runs": [], "note": "the run journal is off (machine.json monitor.journal)"})),
         },
-        _ => match path.strip_prefix("/api/runs/") {
-            Some(rest) => run_route(rest, shared),
-            None => text(404, "not found"),
+        "/api/uploads" => match &shared.uploads {
+            Some(f) => json_body(json!({
+                "enabled": true,
+                "files": f.list(),
+                "folder": f.dir.display().to_string(),
+                "max_bytes": uploads::MAX_FILE,
+                "extensions": uploads::EXTENSIONS,
+                "header": UPLOAD_HEADER,
+            })),
+            None => json_body(json!({"enabled": false, "files": [], "note": "uploads are off (rcnc Settings: Remote monitor)"})),
         },
+        _ => {
+            if let Some(rest) = path.strip_prefix("/api/runs/") {
+                run_route(rest, shared)
+            } else if let Some(name) = path.strip_prefix("/api/uploads/") {
+                match shared.uploads.as_ref().and_then(|f| f.file(&path_decode(name))) {
+                    Some(p) => match std::fs::read(&p) {
+                        Ok(b) => {
+                            let file = p.file_name().map(|n| n.to_string_lossy().replace(['"', '\\'], "_")).unwrap_or_default();
+                            Response { status: 200, content_type: "application/octet-stream", body: Body::Bytes(b), extra: vec![("Content-Disposition", format!("attachment; filename=\"{file}\""))] }
+                        }
+                        Err(e) => text(500, &e.to_string()),
+                    },
+                    None => text(404, "no such upload"),
+                }
+            } else {
+                text(404, "not found")
+            }
+        }
     }
 }
 
@@ -364,6 +497,15 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 fn percent_decode(s: &str) -> String {
+    decode(s, true)
+}
+
+/// A path segment: `+` is a plus there.
+fn path_decode(s: &str) -> String {
+    decode(s, false)
+}
+
+fn decode(s: &str, plus_is_space: bool) -> String {
     let b = s.as_bytes();
     let mut out = vec![];
     let mut i = 0;
@@ -379,7 +521,7 @@ fn percent_decode(s: &str) -> String {
                     Err(_) => out.push(b'%'),
                 }
             }
-            b'+' => out.push(b' '),
+            b'+' if plus_is_space => out.push(b' '),
             c => out.push(c),
         }
         i += 1;
@@ -422,7 +564,32 @@ mod tests {
             Some((p, q)) => (p.to_string(), q.to_string()),
             None => (path.to_string(), String::new()),
         };
-        Request { method: method.into(), path, query, headers: auth.map(|a| vec![("Authorization".to_string(), a.to_string())]).unwrap_or_default() }
+        Request {
+            method: method.into(),
+            path,
+            query,
+            headers: auth.map(|a| vec![("Authorization".to_string(), a.to_string())]).unwrap_or_default(),
+            peer: "test".into(),
+        }
+    }
+
+    fn respond(r: &Request, s: &Shared) -> Response {
+        answer(r, s, &mut std::io::empty())
+    }
+
+    fn upload_req(name: &str, body: &[u8], auth: Option<&str>, header: bool) -> Request {
+        let mut r = req("POST", &format!("/api/uploads/{name}"), auth);
+        r.headers.push(("Content-Length".into(), body.len().to_string()));
+        if header {
+            r.headers.push((UPLOAD_HEADER.into(), "1".into()));
+        }
+        r
+    }
+
+    fn temp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rcnc-srv-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
     }
 
     const TOKEN: &str = "abcdefghijkl1234";
@@ -435,28 +602,36 @@ mod tests {
     }
 
     #[test]
-    fn every_route_is_read_only_and_anything_else_is_refused() {
-        assert!(ROUTES.iter().all(|(m, _)| *m == "GET"));
-        let s = Shared::new(TOKEN, None);
+    fn the_only_write_is_an_upload_and_anything_else_is_refused() {
+        // every route reads, but the one upload
+        let writes: Vec<_> = ROUTES.iter().filter(|(m, _)| *m != "GET").collect();
+        assert_eq!(writes, [&("POST", "/api/uploads/<name>")]);
+        let dir = temp("methods");
+        let s = Shared::new(TOKEN, None, Some(dir.clone()));
         let bearer = format!("Bearer {TOKEN}");
         for (_, route) in ROUTES {
-            let path = route.replace("<id>", "x");
+            let path = route.replace("<id>", "x").replace("<name>", "x.nc");
             for m in ["POST", "PUT", "DELETE", "PATCH", "OPTIONS", "CONNECT", "TRACE", "FOO"] {
+                if m == "POST" && path.starts_with("/api/uploads/") {
+                    continue;
+                }
                 // refused before the token is even looked at
                 for auth in [None, Some(bearer.as_str())] {
                     let r = respond(&req(m, &path, auth), &s);
                     assert_eq!(r.status, 405, "{m} {path}");
-                    assert!(r.extra.iter().any(|(k, v)| *k == "Allow" && v == "GET, HEAD"));
+                    assert!(r.extra.iter().any(|(k, v)| *k == "Allow" && v.starts_with("GET, HEAD")));
                 }
             }
         }
+        // none of those wrote anything
+        assert!(!dir.exists());
         assert_eq!(respond(&req("GET", "/", Some(&bearer)), &s).status, 200);
         assert_eq!(respond(&req("HEAD", "/api/live", Some(&bearer)), &s).status, 200);
     }
 
     #[test]
     fn the_token_is_needed() {
-        let s = Shared::new(TOKEN, None);
+        let s = Shared::new(TOKEN, None, None);
         assert_eq!(respond(&req("GET", "/api/live", None), &s).status, 401);
         assert_eq!(respond(&req("GET", "/api/live", Some("Bearer wrong-token-xx")), &s).status, 401);
         assert_eq!(respond(&req("GET", "/api/live", Some(&format!("Bearer {TOKEN}"))), &s).status, 200);
@@ -468,7 +643,7 @@ mod tests {
         c.headers.push(("Cookie".into(), format!("a=b; rcnc_monitor={TOKEN}")));
         assert_eq!(respond(&c, &s).status, 200);
         // too short a token opens nothing, even when it's given
-        let short = Shared::new("short", None);
+        let short = Shared::new("short", None, None);
         assert_eq!(respond(&req("GET", "/api/live", Some("Bearer short")), &short).status, 401);
     }
 
@@ -477,11 +652,56 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rcnc-srv-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("secret.jsonl"), "{}\n").unwrap();
-        let s = Shared::new(TOKEN, Some(dir.join("runs")));
+        let s = Shared::new(TOKEN, Some(dir.join("runs")), Some(dir.join("uploads")));
         let bearer = format!("Bearer {TOKEN}");
         for p in ["/api/runs/../secret", "/api/runs/..%2Fsecret", "/api/runs/%2e%2e/secret/journal", "/api/runs/C:\\x"] {
             assert_eq!(respond(&req("GET", p, Some(&bearer)), &s).status, 404, "{p}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uploads_need_the_token_the_header_and_a_good_name() {
+        let dir = temp("upload");
+        let s = Shared::new(TOKEN, None, Some(dir.clone()));
+        let bearer = format!("Bearer {TOKEN}");
+        let body = b"G0 X0\nM30\n";
+        let up = |r: Request| answer(&r, &s, &mut &body[..]);
+        assert_eq!(up(upload_req("part.nc", body, None, true)).status, 401);
+        assert_eq!(up(upload_req("part.nc", body, Some("Bearer wrong-token-xx"), true)).status, 401);
+        // a token in the address isn't enough to write
+        let mut q = upload_req("part.nc", body, None, true);
+        q.query = format!("token={TOKEN}");
+        assert_eq!(up(q).status, 401);
+        // the cookie alone (what a page on another site could ride on) isn't either
+        let mut c = upload_req("part.nc", body, None, false);
+        c.headers.push(("Cookie".into(), format!("rcnc_monitor={TOKEN}")));
+        assert_eq!(up(c).status, 403);
+        let mut nolen = req("POST", "/api/uploads/part.nc", Some(&bearer));
+        nolen.headers.push((UPLOAD_HEADER.into(), "1".into()));
+        assert_eq!(up(nolen).status, 411);
+        for bad in ["..%2Fx.nc", "%2E%2E%5Cx.nc", "x.exe", "CON.nc", ".hidden.nc", "a%00.nc"] {
+            assert_eq!(up(upload_req(bad, body, Some(&bearer), true)).status, 400, "{bad}");
+        }
+        assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none(), "nothing saved yet");
+        let r = up(upload_req("my%20part+1.nc", body, Some(&bearer), true));
+        assert_eq!(r.status, 201);
+        assert_eq!(std::fs::read(dir.join("my part+1.nc")).unwrap(), body);
+        assert_eq!(up(upload_req("my%20part+1.nc", body, Some(&bearer), true)).status, 201);
+        assert!(dir.join("my part+1 (2).nc").is_file(), "a second one never replaces the first");
+        let got = s.take_uploaded();
+        assert_eq!(got.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(), ["my part+1.nc", "my part+1 (2).nc"]);
+        assert!(got.iter().all(|u| u.is_gcode() && u.from == "test"));
+        assert!(s.take_uploaded().is_empty());
+        let list = respond(&req("GET", "/api/uploads", Some(&bearer)), &s);
+        let v: serde_json::Value = serde_json::from_slice(list.body.bytes()).unwrap();
+        assert_eq!(v["files"].as_array().unwrap().len(), 2);
+        let file = respond(&req("GET", "/api/uploads/my%20part+1.nc", Some(&bearer)), &s);
+        assert_eq!((file.status, file.body.bytes()), (200, &body[..]));
+        assert_eq!(respond(&req("GET", "/api/uploads/..%2F..%2Fsecret.nc", Some(&bearer)), &s).status, 404);
+        // uploads off: refused, and nothing is listed
+        let off = Shared::new(TOKEN, None, None);
+        assert_eq!(answer(&upload_req("part.nc", body, Some(&bearer), true), &off, &mut &body[..]).status, 403);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -110,14 +110,15 @@ pub struct MachineConfig {
     pub tool_change_touch_off: bool,
     pub tool_change: ToolChangeSettings,
     pub wash_down: WashDownSettings,
-    /// The run journal and the read-only remote monitor (web page).
+    /// The run journal and the remote monitor (web page).
     pub monitor: MonitorSettings,
 }
 
-/// The run journal (`runs\<time>-<program>.jsonl` in the data folder) and the read-only web monitor.
-/// The monitor only ever shows the machine: it has no way to move it, start or stop a program, or change a
-/// setting. It is off until it is switched on here, with a token: it is a new listener on the mill PC's
-/// network, and opening one should go with a firewall rule made on purpose.
+/// The run journal (`runs\<time>-<program>.jsonl` in the data folder) and the web monitor.
+/// The monitor shows the machine and can take uploaded files into one folder; it has no way to move the
+/// machine, load, start or stop a program, or change a setting. It is off until it is switched on here, with
+/// a token: it is a new listener on the mill PC's network, and opening one should go with a firewall rule
+/// made on purpose.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MonitorSettings {
@@ -134,11 +135,16 @@ pub struct MonitorSettings {
     pub token: String,
     /// Journals kept: the oldest beyond this many are deleted when a run starts (0: keep all).
     pub keep_runs: usize,
+    /// Let the monitor page upload files (G-code, setup sheets, drawings) into `upload_dir`. They are only
+    /// saved: opening one is done at the machine, in rcnc. Applies the next time rcnc starts.
+    pub uploads: bool,
+    /// Where uploads go; empty: the `uploads` folder in the data folder.
+    pub upload_dir: String,
 }
 
 impl Default for MonitorSettings {
     fn default() -> Self {
-        MonitorSettings { journal: true, server: false, bind: "0.0.0.0".into(), port: 7351, token: String::new(), keep_runs: 500 }
+        MonitorSettings { journal: true, server: false, bind: "0.0.0.0".into(), port: 7351, token: String::new(), keep_runs: 500, uploads: true, upload_dir: String::new() }
     }
 }
 

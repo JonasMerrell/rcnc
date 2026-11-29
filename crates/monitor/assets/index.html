@@ -53,6 +53,11 @@ button,select{background:var(--raised);color:var(--text);border:1px solid var(--
 .legend i{display:inline-block;width:14px;height:3px;border-radius:2px}
 .full{grid-column:1/-1}
 .note{font-size:12px;color:var(--muted);margin-top:6px}
+.drop{display:block;border:2px dashed var(--border);border-radius:10px;padding:22px 12px;text-align:center;cursor:pointer}
+.drop.over{border-color:var(--accent);background:#16263d}
+.drop input{display:none}
+.up{font-size:13.5px;padding:6px 0;border-bottom:1px solid var(--border);overflow-wrap:anywhere}
+.up .bar{height:6px;margin:4px 0 0}.up.err{color:#ff9a9d}.up.ok{color:#8fd6a8}
 </style>
 </head>
 <body>
@@ -60,7 +65,7 @@ button,select{background:var(--raised);color:var(--text);border:1px solid var(--
   <h1>rcnc monitor</h1>
   <span id="hdrState" class="pill">…</span>
   <span id="hdrAge" class="small muted"></span>
-  <nav><a href="#live" id="navLive">Live</a><a href="#runs" id="navRuns">Runs</a></nav>
+  <nav><a href="#live" id="navLive">Live</a><a href="#runs" id="navRuns">Runs</a><a href="#upload" id="navUpload">Upload</a></nav>
 </header>
 <main id="main"></main>
 <script>
@@ -78,9 +83,10 @@ async function get(url){const r=await fetch(url,{cache:"no-store",credentials:"s
 function route(){
   const h=location.hash||"#live";
   clearTimeout(timer);
-  $("#navLive").classList.toggle("on",h==="#live");$("#navRuns").classList.toggle("on",h.startsWith("#run"));
+  $("#navLive").classList.toggle("on",h==="#live");$("#navRuns").classList.toggle("on",h.startsWith("#run"));$("#navUpload").classList.toggle("on",h==="#upload");
   if(h.startsWith("#run=")){view="run";runId=decodeURIComponent(h.slice(5));showRun(runId)}
   else if(h==="#runs"){view="runs";showRuns()}
+  else if(h==="#upload"){view="upload";showUploads()}
   else{view="live";poll()}
 }
 window.addEventListener("hashchange",route);
@@ -156,7 +162,7 @@ function renderLive(L){
   if(R)h+=`<div class="card full"><h2>Toolpath</h2>${pathControls("lc")}<canvas id="lc"></canvas></div>`;
   h+=`<div class="card"><h2>Recent events</h2><div class="events">${(L.events||[]).map(evLine).join("")||'<span class="muted">none yet</span>'}</div></div>`;
   h+=`<div class="card"><h2>Message log</h2><div class="events">${(L.log||[]).map(m=>`<div class="ev">${esc(m)}</div>`).join("")}</div></div>`;
-  h+=`</div><p class="note">${esc(L.rcnc)} · server ${esc(L.server)} · read-only: nothing on this page can move the machine or change a setting.</p>`;
+  h+=`</div><p class="note">${esc(L.rcnc)} · server ${esc(L.server)} · nothing on this page can move the machine, load a program or change a setting.</p>`;
   const keepView=document.getElementById("lc")?saveView("lc"):null;
   $("#main").innerHTML=h;
   if(R){drawPath("lc",R.id,R.done_ranges,R.executing,keepView)}
@@ -205,6 +211,62 @@ async function showRuns(){
     document.querySelectorAll("tr.click").forEach(tr=>tr.onclick=()=>location.hash="#run="+encodeURIComponent(tr.dataset.id));
   }catch(e){$("#main").innerHTML=`<div class="banner red">${esc(e.message)}</div>`}
 }
+// ---------- uploads ----------
+const size=b=>b>=1<<20?(b/1048576).toFixed(1)+" MB":b>=1024?(b/1024).toFixed(0)+" kB":b+" B";
+let upInfo=null;
+async function showUploads(){
+  $("#hdrState").textContent="Upload";$("#hdrState").className="pill";$("#hdrAge").textContent="";
+  $("#main").innerHTML=`<p class="muted">Loading…</p>`;
+  try{upInfo=await get("/api/uploads")}catch(e){$("#main").innerHTML=`<div class="banner red">${esc(e.message)}</div>`;return}
+  if(!upInfo.enabled){$("#main").innerHTML=`<div class="banner grey">${esc(upInfo.note)}</div>`;return}
+  const accept=upInfo.extensions.map(e=>"."+e).join(",");
+  $("#main").innerHTML=`<div class="grid">
+    <div class="card"><h2>Send files to the mill PC</h2>
+      <label class="drop" id="drop"><input type="file" id="pick" multiple accept="${esc(accept)}"><b>Choose files</b> or drop them here<div class="small muted" style="margin-top:6px">G-code, setup sheets, drawings and models, up to ${size(upInfo.max_bytes)} each</div></label>
+      <div id="queue"></div>
+      <p class="note">Files are only saved, into ${esc(upInfo.folder)}. A file whose name is taken is saved as “name (2)”, so nothing already there, or open in rcnc, is replaced. rcnc shows each upload; opening it and starting it is done at the machine.</p>
+    </div>
+    <div class="card"><h2>Uploaded (newest first)</h2><div id="upList"></div></div>
+  </div>`;
+  listUploads(upInfo.files);
+  const drop=$("#drop"),pick=$("#pick");
+  pick.onchange=()=>{sendAll([...pick.files]);pick.value=""};
+  drop.ondragover=e=>{e.preventDefault();drop.classList.add("over")};
+  drop.ondragleave=()=>drop.classList.remove("over");
+  drop.ondrop=e=>{e.preventDefault();drop.classList.remove("over");sendAll([...e.dataTransfer.files])};
+}
+function listUploads(files){
+  const el=$("#upList");if(!el)return;
+  el.innerHTML=files.length?`<div style="overflow-x:auto"><table><tr><th>File</th><th>Size</th><th>Uploaded</th></tr>${files.map(f=>`<tr><td><a href="/api/uploads/${encodeURIComponent(f.name)}">${esc(f.name)}</a></td><td>${size(f.bytes)}</td><td class="small">${when(f.t)}</td></tr>`).join("")}</table></div>`:`<p class="muted">Nothing uploaded yet</p>`;
+}
+async function sendAll(files){
+  for(const f of files){await sendOne(f)}
+  try{const d=await get("/api/uploads");listUploads(d.files)}catch(e){}
+}
+function sendOne(f){
+  return new Promise(done=>{
+    const row=document.createElement("div");row.className="up";
+    row.innerHTML=`<div>${esc(f.name)} <span class="muted small">${size(f.size)}</span> <span class="st"></span></div><div class="bar"><div style="width:0"></div></div>`;
+    $("#queue").prepend(row);
+    const st=row.querySelector(".st"),bar=row.querySelector(".bar>div");
+    const fail=m=>{row.classList.add("err");st.textContent=m;row.querySelector(".bar").remove();done()};
+    const ext=(f.name.split(".").pop()||"").toLowerCase();
+    if(!f.name.includes(".")||!upInfo.extensions.includes(ext))return fail("— not a kind of file taken");
+    if(f.size>upInfo.max_bytes)return fail("— too big");
+    if(!f.size)return fail("— empty");
+    const x=new XMLHttpRequest();
+    x.open("POST","/api/uploads/"+encodeURIComponent(f.name));
+    x.setRequestHeader(upInfo.header,"1");
+    x.upload.onprogress=e=>{if(e.lengthComputable)bar.style.width=(100*e.loaded/e.total).toFixed(0)+"%"};
+    x.onload=()=>{
+      let m=x.responseText;try{const j=JSON.parse(m);m=j.message||m;if(j.name&&j.name!==f.name)m+=` (saved as ${j.name})`}catch(e){}
+      if(x.status===201){row.classList.add("ok");st.textContent="— "+m;bar.style.width="100%";done()}else fail(`— ${x.status}: ${m.trim()}`)
+    };
+    x.onerror=()=>fail("— the connection dropped; nothing was saved");
+    x.send(f);
+  });
+}
+
 async function showRun(id){
   $("#main").innerHTML=`<p class="muted">Loading…</p>`;
   let R;try{R=await get("/api/runs/"+encodeURIComponent(id))}catch(e){$("#main").innerHTML=`<div class="banner red">${esc(e.message)}</div>`;return}

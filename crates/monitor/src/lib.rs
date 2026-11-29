@@ -1,4 +1,4 @@
-//! The run journal and the read-only remote monitor.
+//! The run journal and the remote monitor.
 //!
 //! Data goes one way only:
 //!
@@ -9,13 +9,16 @@
 //! ```
 //!
 //! Nothing in this crate holds the controller's handle or can send it a command: the monitor gets snapshots
-//! and has no channel back. The HTTP server reads the live view and the journal files, nothing else.
+//! and has no channel back. The HTTP server reads the live view and the journal files. The one thing it
+//! writes is an uploaded file, as a new file in the upload folder ([`uploads`]); the window is told, and
+//! opening it is done at the machine.
 
 pub mod journal;
 pub mod recorder;
 pub mod report;
 pub mod server;
 pub mod toolpath;
+pub mod uploads;
 
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -28,6 +31,7 @@ use machine::{MonitorSettings, Snapshot};
 use serde_json::json;
 
 pub use recorder::{Recorder, VfdSample};
+pub use uploads::Uploaded;
 
 /// The shortest token the server accepts.
 pub const MIN_TOKEN: usize = 12;
@@ -114,7 +118,7 @@ impl Monitor {
     pub fn start(rx: Receiver<Arc<Snapshot>>, dropped: Arc<AtomicU64>, opts: Options) -> Monitor {
         let runs_dir = opts.settings.journal.then(|| opts.data_dir.join("runs"));
         // the server lists journals even if new ones are off for now
-        let shared = server::Shared::new(&opts.settings.token, Some(opts.data_dir.join("runs")));
+        let shared = server::Shared::new(&opts.settings.token, Some(opts.data_dir.join("runs")), upload_dir(&opts.settings, &opts.data_dir));
         let status = Arc::new(Mutex::new(start_server(&opts.settings, &shared)));
         let (tx, ui_rx) = mpsc::sync_channel::<UiInput>(64);
         let crash = CrashNote::default();
@@ -144,6 +148,16 @@ impl Monitor {
         self.status.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
+    /// Files uploaded through the page since the last call.
+    pub fn take_uploads(&self) -> Vec<Uploaded> {
+        self.shared.take_uploaded()
+    }
+
+    /// Where uploads are saved, if they're on.
+    pub fn upload_dir(&self) -> Option<PathBuf> {
+        self.shared.uploads.as_ref().map(|f| f.dir.clone())
+    }
+
     /// rcnc is closing: end the run's journal (after the controller has stopped the machine).
     pub fn shut_down(&self, timeout: Duration) {
         if self.done.load(Ordering::SeqCst) {
@@ -154,6 +168,11 @@ impl Monitor {
             let _ = wait.recv_timeout(timeout);
         }
     }
+}
+
+/// The upload folder the settings name (None: uploads are off).
+pub fn upload_dir(s: &MonitorSettings, data_dir: &std::path::Path) -> Option<PathBuf> {
+    s.uploads.then(|| if s.upload_dir.trim().is_empty() { data_dir.join("uploads") } else { PathBuf::from(s.upload_dir.trim()) })
 }
 
 fn start_server(s: &MonitorSettings, shared: &Arc<server::Shared>) -> String {
@@ -266,6 +285,7 @@ mod tests {
             include_str!("journal.rs"),
             include_str!("report.rs"),
             include_str!("toolpath.rs"),
+            include_str!("uploads.rs"),
         ];
         // spelled in pieces so this test doesn't find itself
         let forbidden = [["Controller", "Handle"].concat(), ["Command", "::"].concat(), ["mpsc::Sender<", "Command"].concat(), [".send(", "Command"].concat()];

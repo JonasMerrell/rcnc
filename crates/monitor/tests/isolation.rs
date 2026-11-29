@@ -143,3 +143,79 @@ fn hung_web_clients_cannot_hold_up_the_controller_or_the_monitor() {
     mon.shut_down(Duration::from_secs(2));
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// Uploads go to the upload folder and nowhere else, while the machine runs, without it noticing: a whole
+/// one is saved under a new name, one cut off or stalled leaves nothing, and the program running stays.
+#[test]
+fn uploads_while_running_only_add_files_and_cannot_stall_anything() {
+    let data = std::env::temp_dir().join(format!("rcnc-monitor-upload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let (tap, rx, dropped) = SnapshotTap::new(monitor::TAP_CAPACITY);
+    let settings = MonitorSettings { server: true, bind: "127.0.0.1".into(), port: 0, token: TOKEN.into(), ..Default::default() };
+    let h = ControllerHandle::spawn_with_tap(controller(settings.clone()), Some(tap));
+    let mon = Monitor::start(rx, dropped, Options { data_dir: data.clone(), settings, version: "test".into() });
+    let status = mon.server_status();
+    let addr = status.strip_prefix("listening on http://").unwrap_or_else(|| panic!("{status}")).to_string();
+    let uploads = mon.upload_dir().unwrap();
+    assert_eq!(uploads, data.join("uploads"));
+    h.send(Command::Connect);
+    h.send(Command::Reset);
+    wait_for(&h, Mode::Idle);
+    h.send(Command::Load { name: "t.nc".into(), text: "M3 S8000\nG1 X50 F100\nM30".into() });
+    h.send(Command::CycleStart);
+    wait_for(&h, Mode::Running);
+    let head = |name: &str, len: usize, expect: bool| {
+        format!(
+            "POST /api/uploads/{name} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\nX-Rcnc-Upload: 1\r\nContent-Length: {len}\r\n{}\r\n",
+            if expect { "Expect: 100-continue\r\n" } else { "" }
+        )
+    };
+    let body: Vec<u8> = "G1 X1 Y1 F500\n".repeat(80_000).into_bytes(); // ~1.1 MB
+
+    // one that stalls halfway, and one that hangs up halfway
+    let mut stalled = TcpStream::connect(&addr).unwrap();
+    stalled.write_all(head("stalled.nc", body.len(), false).as_bytes()).unwrap();
+    stalled.write_all(&body[..body.len() / 2]).unwrap();
+    {
+        let mut cut = TcpStream::connect(&addr).unwrap();
+        cut.write_all(head("cut.nc", body.len(), false).as_bytes()).unwrap();
+        cut.write_all(&body[..1000]).unwrap();
+    }
+
+    // a whole one, the way curl sends it: headers, wait for the go-ahead, then the body
+    let mut s = TcpStream::connect(&addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(head("part.nc", body.len(), true).as_bytes()).unwrap();
+    let mut go = [0u8; 25];
+    s.read_exact(&mut go).unwrap();
+    assert_eq!(&go, b"HTTP/1.1 100 Continue\r\n\r\n");
+    s.write_all(&body).unwrap();
+    let mut answer = String::new();
+    let _ = s.read_to_string(&mut answer);
+    assert!(answer.starts_with("HTTP/1.1 201"), "{answer}");
+    assert_eq!(std::fs::read(uploads.join("part.nc")).unwrap(), body);
+
+    // the controller didn't notice: same program, still running, no stall
+    let gap = longest_gap(&h, 1.0);
+    assert!(gap < 0.15, "the controller stalled {gap:.3} s");
+    let snap = h.snapshot();
+    assert_eq!((snap.mode, snap.program_name.as_deref()), (Mode::Running, Some("t.nc")));
+    let got = mon.take_uploads();
+    assert_eq!(got.len(), 1);
+    assert_eq!((got[0].name.as_str(), got[0].bytes), ("part.nc", body.len() as u64));
+
+    // the stalled one is dropped at the timeout, and neither half-file ever shows up
+    std::thread::sleep(monitor::server::IO_TIMEOUT + Duration::from_secs(1));
+    let mut names: Vec<String> = std::fs::read_dir(&uploads).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["part.nc"]);
+    let mut rest = vec![];
+    stalled.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let _ = stalled.read_to_end(&mut rest);
+    let rest = String::from_utf8_lossy(&rest);
+    assert!(rest.is_empty() || rest.starts_with("HTTP/1.1 408"), "{rest}");
+    assert!(mon.take_uploads().is_empty());
+    assert!(h.shut_down(Duration::from_secs(2)));
+    mon.shut_down(Duration::from_secs(2));
+    let _ = std::fs::remove_dir_all(&data);
+}

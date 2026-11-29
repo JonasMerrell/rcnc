@@ -3,7 +3,7 @@ name = "cnc-monitor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Run journal and read-only remote monitor: snapshots in from the controller, nothing back"
+description = "Run journal and remote monitor: snapshots in from the controller, nothing back; uploads only saved"
 
 [lib]
 name = "monitor"

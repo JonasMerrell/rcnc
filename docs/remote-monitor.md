@@ -1,17 +1,17 @@
 # Run journal and remote monitor
 
-rcnc keeps a journal of every program run and can serve a read-only web page of the machine and of
-past runs.
+rcnc keeps a journal of every program run and can serve a web page of the machine and of past runs,
+and take files uploaded from it.
 
 ## What it can't do
 
-The monitor is **read-only by construction**. The `monitor` crate never gets the controller's handle or
-command channel. It receives snapshots through a `SnapshotTap`, which the controller thread offers
-with `try_send` and never waits on, and it has no channel back. The server answers `GET`/`HEAD` only and
-returns `405` for anything else. It serves only the live view and the journal files.
+The monitor **can't touch the machine by construction**. The `monitor` crate never gets the controller's
+handle or command channel. It receives snapshots through a `SnapshotTap`, which the controller thread
+offers with `try_send` and never waits on, and it has no channel back. The server answers `GET`/`HEAD`,
+plus `POST /api/uploads/<name>`, and returns `405` for anything else.
 
-There is no feed hold, stop, start, offset, wear or file editing on it. A feed-hold button would be a
-separate, deliberate change.
+There is no feed hold, stop, start, load, offset, wear or file editing on it. An upload is only saved as a
+new file; it is opened at the machine. A feed-hold button would be a separate, deliberate change.
 
 ## Journal
 
@@ -90,6 +90,30 @@ handle @rcnc {
 	}
 }
 ```
+
+## Uploads
+
+The **Upload** tab sends files to the mill PC: pick them or drop them on it (phone or desktop). On by
+default once the server is on (Settings: *Take files uploaded from the page*, applies at the next
+start).
+
+- **Where:** `<data folder>\uploads` (`%APPDATA%\rcnc\uploads`), or the folder set in Settings.
+- **Only saved:** never loaded, run or used to replace anything. A name already taken is saved as
+  `name (2).nc`, so the program open in rcnc (which rcnc reloads when its file changes) can't be
+  swapped from the network. rcnc shows each new upload over the program with an **Open** button
+  (enabled only when the machine is stopped) and notes it in the log, with where it came from.
+- **What:** G-code (`nc tap ngc gcode gc cnc nc1 txt`), setup sheets and drawings (`html htm pdf png jpg
+  jpeg svg dxf`), models (`step stp stl 3mf`) and `json csv`. Up to 64 MB a file, and 2 GB in the folder
+  (delete old ones by hand). No paths, hidden files, Windows device names or characters Windows refuses.
+- **Whole or nothing:** the body goes to a hidden `.part` file and is renamed only once every byte is in
+  and synced. A cut-off or stalled upload (10 s with nothing coming) leaves nothing.
+- **Signed in, and from the page:** it needs the token (Basic, Bearer or the cookie; not `?token=`) and
+  the header `X-Rcnc-Upload: 1`. A page on another site can't add that header without a CORS preflight,
+  which the server refuses, so it can't upload with the cookie. From a script:
+
+  ```sh
+  curl -u x:<token> -H 'X-Rcnc-Upload: 1' --data-binary @part.nc http://<mill-pc>:7351/api/uploads/part.nc
+  ```
 
 ## Trying it without the mill
 

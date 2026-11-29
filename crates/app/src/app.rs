@@ -152,7 +152,7 @@ pub struct App {
     ears: ears::Ears,
     /// The spindle VFD over RS-485, if the adapter is there.
     vfd: vfd::SpindleVfd,
-    /// The run journal and the read-only remote monitor.
+    /// The run journal and the remote monitor (page and uploads).
     remote: remote::Remote,
 }
 
@@ -508,7 +508,7 @@ impl eframe::App for App {
         self.picked(ctx);
         let program = self.program_file.as_ref().map(|p| p.0.clone());
         self.vfd.poll(&self.snap, program.as_deref(), &self.machine);
-        self.remote.poll(program.as_deref(), &self.vfd);
+        self.remote.poll(program.as_deref(), &self.vfd, &self.machine);
         self.ears.vfd_rpm = self.vfd.rpm();
         self.ears.poll(&self.snap, program.as_deref(), &self.machine);
         if self.ears.listening() || self.vfd.connected() {
@@ -1072,6 +1072,9 @@ impl App {
                 ui.checkbox(&mut self.follow_line, "Follow");
             });
         });
+        if let Some(path) = self.remote.uploads_ui(ui, self.can_open_dialogs()) {
+            self.load_path(path);
+        }
         if !self.toolpath.segs.is_empty() {
             ui.label(
                 RichText::new(format!(
