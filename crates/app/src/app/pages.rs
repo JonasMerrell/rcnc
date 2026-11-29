@@ -734,6 +734,8 @@ impl App {
         self.vfd.settings_ui(ui);
         ui.separator();
         let s = self.snap.clone();
+        self.remote.settings_ui(ui, &s, &self.machine);
+        ui.separator();
         let idle = matches!(s.mode, Mode::Idle | Mode::EStop | Mode::Disconnected | Mode::Alarm);
         if self.draft.config.is_none() {
             self.draft.base = Some(s.config.clone());

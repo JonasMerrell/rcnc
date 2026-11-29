@@ -129,13 +129,19 @@ fn main() -> eframe::Result<()> {
         }
         timeBeginPeriod(1);
     }
+    let monitor_settings = config.monitor.clone();
     let mut controller = Controller::new(config, backend, clock);
     controller.persist_to(data.clone());
     if let Some(e) = settings_error {
         controller.report_alarm(e);
     }
-    let handle = ControllerHandle::spawn(controller);
-    stop_machine_on_panic(handle.clone());
+    // The run journal and the remote monitor get every snapshot the controller publishes, through a tap
+    // it never waits on, and have no way to send it anything.
+    let (tap, snapshots, dropped) = machine::SnapshotTap::new(monitor::TAP_CAPACITY);
+    let handle = ControllerHandle::spawn_with_tap(controller, Some(tap));
+    let version = format!("rcnc {VERSION}{}", if DIRTY { " +dirty" } else { "" });
+    let monitor = Arc::new(monitor::Monitor::start(snapshots, dropped, monitor::Options { data_dir: data.clone(), settings: monitor_settings, version }));
+    stop_machine_on_panic(handle.clone(), monitor.crash_note());
     let sheets = Arc::new(sheet::Sheets::new(data.join("sheets")));
     link::spawn(handle.clone(), sheets.clone());
     let web_data = data.join("webview");
@@ -153,13 +159,18 @@ fn main() -> eframe::Result<()> {
     let result = eframe::run_native(
         "CNC Controller",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, ui_handle, sheets, web_data).with_program(program.map(Into::into))))),
+        Box::new({
+            let monitor = monitor.clone();
+            move |cc| Ok(Box::new(app::App::new(cc, ui_handle, sheets, web_data, monitor).with_program(program.map(Into::into))))
+        }),
     );
     // The window is gone, however it went: the machine must not keep going
     // with nobody watching it.
     if !handle.shut_down(SHUTDOWN_WAIT) {
         eprintln!("the controller did not confirm the machine was stopped");
     }
+    // then the end of the run's journal, if one was going
+    monitor.shut_down(Duration::from_secs(1));
     result
 }
 
@@ -179,7 +190,7 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 /// a panic in the window's event loop aborts the process rather than
 /// unwinding out of `run_native`, so this hook is the last chance to switch
 /// the spindle and drives off.
-fn stop_machine_on_panic(handle: ControllerHandle) {
+fn stop_machine_on_panic(handle: ControllerHandle, crash: monitor::CrashNote) {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         default(info);
@@ -187,6 +198,8 @@ fn stop_machine_on_panic(handle: ControllerHandle) {
         if thread.name() == Some("main") {
             eprintln!("rcnc crashed: stopping the machine");
             handle.shut_down(SHUTDOWN_WAIT);
+            // in the run's journal, after the machine is stopped
+            crash.write(&format!("the window's thread panicked: {info}"));
         }
     }));
 }

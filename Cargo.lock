@@ -795,6 +795,7 @@ dependencies = [
  "cnc-gcode",
  "cnc-listen",
  "cnc-machine",
+ "cnc-monitor",
  "cnc-vfd",
  "eframe",
  "egui_extras",
@@ -841,6 +842,16 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "cnc-monitor"
+version = "0.1.0"
+dependencies = [
+ "cnc-gcode",
+ "cnc-machine",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

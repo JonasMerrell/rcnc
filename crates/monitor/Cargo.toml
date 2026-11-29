@@ -1,0 +1,15 @@
+[package]
+name = "cnc-monitor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Run journal and remote monitor: snapshots in from the controller, nothing back; uploads only saved"
+
+[lib]
+name = "monitor"
+
+[dependencies]
+gcode.workspace = true
+machine.workspace = true
+serde.workspace = true
+serde_json.workspace = true

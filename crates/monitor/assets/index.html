@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>rcnc monitor</title>
+<style>
+:root{--bg:#15171c;--panel:#1d2027;--raised:#272b34;--border:#343944;--text:#e6e8ec;--muted:#8b92a0;--accent:#4d9cf8;--green:#3fb96b;--amber:#f0a830;--red:#e5484d;--mono:ui-monospace,SFMono-Regular,Consolas,Menlo,monospace}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+a{color:var(--accent)}
+header{position:sticky;top:0;z-index:5;background:var(--panel);border-bottom:1px solid var(--border);padding:8px 16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+header h1{font-size:15px;margin:0;font-weight:600;color:var(--muted)}
+nav{margin-left:auto;display:flex;gap:4px}
+nav a{padding:6px 12px;border-radius:6px;text-decoration:none;color:var(--text);background:var(--raised)}
+nav a.on{background:var(--accent);color:#fff}
+main{max-width:1200px;margin:0 auto;padding:12px 16px 40px}
+.pill{display:inline-block;padding:3px 10px;border-radius:99px;font-weight:600;font-size:13px;background:var(--raised)}
+.pill.Running{background:var(--green);color:#06220f}.pill.Alarm,.pill.EStop{background:var(--red);color:#fff}
+.pill.hold{background:var(--amber);color:#2b1a00}.pill.Disconnected{background:var(--border)}
+.banner{border-radius:8px;padding:10px 12px;margin:0 0 12px;font-weight:500}
+.banner.red{background:#4a1a1d;border:1px solid var(--red)}.banner.amber{background:#3d2c0c;border:1px solid var(--amber)}.banner.grey{background:var(--raised);border:1px solid var(--border)}.banner.green{background:#123321;border:1px solid var(--green)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:12px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px;min-width:0}
+.card h2{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 8px;font-weight:600}
+.big{font-size:28px;font-weight:700;font-variant-numeric:tabular-nums}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:3px 12px;font-variant-numeric:tabular-nums}
+.kv dt{color:var(--muted)}.kv dd{margin:0;text-align:right;overflow-wrap:anywhere}
+.muted{color:var(--muted)}.small{font-size:12px}
+.code{font-family:var(--mono);font-size:12.5px;background:#111317;border-radius:6px;padding:6px 0;overflow-x:auto;white-space:pre}
+.code div{padding:0 8px}.code .n{display:inline-block;min-width:4.5em;color:var(--muted);user-select:none}
+.code .done{color:#8fd6a8}.code .exec{background:#3d2c0c;color:#ffd28a}.code .queued{background:#16263d}
+.bar{height:10px;background:var(--raised);border-radius:99px;overflow:hidden;margin:6px 0}
+.bar>div{height:100%;background:var(--green)}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{padding:3px 9px;border-radius:99px;background:var(--raised);font-size:13px}
+.chip.on{background:var(--amber);color:#2b1a00;font-weight:600}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+td,th{padding:5px 6px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}
+th{color:var(--muted);font-weight:500}
+tr.click{cursor:pointer}tr.click:hover{background:var(--raised)}
+.st-done{color:var(--green)}.st-running{color:var(--amber);font-weight:600}.st-interrupted{color:var(--red);font-weight:600}.st-pending,.st-not\ run,.st-passed{color:var(--muted)}
+.r-completed{color:var(--green)}.r-alarm,.r-estop,.r-crash,.r-no\ end\ recorded,.r-disconnected{color:var(--red)}.r-stopped,.r-quit{color:var(--amber)}
+.events{max-height:360px;overflow-y:auto}
+.ev{font-size:13px;padding:3px 0;border-bottom:1px solid #23262d;overflow-wrap:anywhere}
+.ev .t{color:var(--muted);font-variant-numeric:tabular-nums;margin-right:6px}
+.ev.alarm,.ev.estop,.ev.crash{color:#ff9a9d}.ev.hold,.ev.pause{color:#ffd28a}
+canvas{width:100%;height:340px;background:#111317;border-radius:8px;display:block;touch-action:none}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+button,select{background:var(--raised);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 10px;font:inherit}
+.legend span{display:inline-flex;align-items:center;gap:4px;margin-right:10px;font-size:12px;color:var(--muted)}
+.legend i{display:inline-block;width:14px;height:3px;border-radius:2px}
+.full{grid-column:1/-1}
+.note{font-size:12px;color:var(--muted);margin-top:6px}
+.drop{display:block;border:2px dashed var(--border);border-radius:10px;padding:22px 12px;text-align:center;cursor:pointer}
+.drop.over{border-color:var(--accent);background:#16263d}
+.drop input{display:none}
+.up{font-size:13.5px;padding:6px 0;border-bottom:1px solid var(--border);overflow-wrap:anywhere}
+.up .bar{height:6px;margin:4px 0 0}.up.err{color:#ff9a9d}.up.ok{color:#8fd6a8}
+</style>
+</head>
+<body>
+<header>
+  <h1>rcnc monitor</h1>
+  <span id="hdrState" class="pill">…</span>
+  <span id="hdrAge" class="small muted"></span>
+  <nav><a href="#live" id="navLive">Live</a><a href="#runs" id="navRuns">Runs</a><a href="#upload" id="navUpload">Upload</a></nav>
+</header>
+<main id="main"></main>
+<script>
+"use strict";
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt=(v,d=3)=>v==null||!isFinite(v)?"–":Number(v).toFixed(d);
+const clock=s=>{if(s==null)return"–";s=Math.max(0,Math.round(s));const h=Math.floor(s/3600),m=Math.floor(s/60)%60,x=s%60;return h?`${h}:${String(m).padStart(2,"0")}:${String(x).padStart(2,"0")}`:`${m}:${String(x).padStart(2,"0")}`};
+const when=t=>t?new Date(t*1000).toLocaleString():"–";
+const hhmmss=t=>t?new Date(t*1000).toLocaleTimeString():"";
+let live=null,timer=null,view="live",runId=null,paths={};
+
+async function get(url){const r=await fetch(url,{cache:"no-store",credentials:"same-origin"});if(!r.ok)throw new Error(r.status+" "+(await r.text()));return r.json()}
+
+function route(){
+  const h=location.hash||"#live";
+  clearTimeout(timer);
+  $("#navLive").classList.toggle("on",h==="#live");$("#navRuns").classList.toggle("on",h.startsWith("#run"));$("#navUpload").classList.toggle("on",h==="#upload");
+  if(h.startsWith("#run=")){view="run";runId=decodeURIComponent(h.slice(5));showRun(runId)}
+  else if(h==="#runs"){view="runs";showRuns()}
+  else if(h==="#upload"){view="upload";showUploads()}
+  else{view="live";poll()}
+}
+window.addEventListener("hashchange",route);
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&view==="live")poll()});
+
+// ---------- live ----------
+async function poll(){
+  clearTimeout(timer);
+  try{live=await get("/api/live");renderLive(live)}catch(e){$("#hdrState").textContent="offline";$("#hdrState").className="pill Disconnected";$("#hdrAge").textContent=String(e.message||e)}
+  if(view==="live"&&!document.hidden)timer=setTimeout(poll,1000);
+}
+function stateLabel(L){if(!L.connected)return["Disconnected","Disconnected"];if(L.hold&&L.state==="Running")return["Feed hold","hold"];if(L.paused)return["Paused","hold"];return[L.state,L.state]}
+function renderLive(L){
+  const [label,cls]=stateLabel(L);
+  $("#hdrState").textContent=label;$("#hdrState").className="pill "+cls;
+  const age=L.snapshot_age??0;
+  $("#hdrAge").textContent=age>2?`no update from the controller for ${age.toFixed(0)} s`:(L.program?esc(L.program):"");
+  const R=L.run;let h="";
+  if(age>2)h+=`<div class="banner red">The controller hasn't published a state for ${age.toFixed(0)} s: rcnc may be hung or closed. What's below is the last state seen.</div>`;
+  if(L.alarm)h+=`<div class="banner red">Alarm: ${esc(L.alarm)}</div>`;
+  if(L.estop_input)h+=`<div class="banner red">E-stop input is active</div>`;
+  if(L.paused)h+=`<div class="banner amber">Paused: ${esc(L.paused)}</div>`;
+  else if(L.hold&&L.state==="Running")h+=`<div class="banner amber">Feed hold</div>`;
+  if(L.journal_error)h+=`<div class="banner amber">Journal: ${esc(L.journal_error)}</div>`;
+  if(!R&&L.last_run){const E=L.last_run;h+=`<div class="banner ${E.result==="completed"?"green":"grey"}">Last run: <b>${esc(E.program)}</b> — <span class="r-${esc(E.result)}">${esc(E.result)}</span>${E.message?": "+esc(E.message):""}. Last line done ${E.last_done??"–"}${E.result!=="completed"&&E.executing?`, stopped on line ${E.executing}`:""}. <a href="#run=${encodeURIComponent(E.id)}">Open the journal</a></div>`}
+  h+=`<div class="grid">`;
+  // line card
+  if(R){
+    const pct=R.fraction!=null?(R.fraction*100):null;
+    h+=`<div class="card full"><h2>Program</h2>
+      <div class="row" style="justify-content:space-between"><div><b>${esc(R.program)}</b>${R.op?` · op ${R.op.op}: ${esc(R.op.name)}${R.op.tool!=null?` (T${R.op.tool})`:""}`:""}</div>
+      <div class="muted small">elapsed ${clock(R.elapsed)}${R.estimate_left!=null?` · about ${clock(R.estimate_left)} left of ${clock(R.estimate_total)} (estimate)`:""}</div></div>
+      <div class="bar"><div style="width:${pct??0}%"></div></div>
+      <div class="row" style="gap:22px">
+        <div><div class="muted small">Executing (board)</div><div class="big">${R.executing??"–"}</div></div>
+        <div><div class="muted small">Last line done</div><div class="big" style="color:var(--green)">${R.last_done??"–"}</div></div>
+        <div><div class="muted small">Read ahead (queued)</div><div class="big" style="color:var(--muted)">${R.queued??"–"}</div></div>
+        <div><div class="muted small">of</div><div class="big muted">${R.lines}</div></div>
+      </div>
+      <div class="note">Executing is the board's own line, from the segments it has played. Read ahead is what rcnc has queued to the planner and the board (up to ~0.25 s of motion): it has <b>not</b> been cut yet. Restart from the executing line, not the queued one.</div>
+      <div class="code" style="margin-top:8px">${(R.context||[]).map(([n,t])=>`<div class="${n===R.executing?"exec":(R.queued!=null&&n>R.executing&&n<=R.queued?"queued":(isDone(R.done_ranges,n)?"done":""))}"><span class="n">${n}${n===R.executing?" ▶":""}</span>${esc(t)}</div>`).join("")}</div>
+    </div>`;
+  }else{
+    h+=`<div class="card full"><h2>Program</h2><div>${L.program?`<b>${esc(L.program)}</b> loaded, not running.`:"No program loaded."}</div></div>`;
+  }
+  const sp=L.spindle||{},vf=sp.vfd;
+  h+=`<div class="card"><h2>Position (${esc(L.coord_system)})</h2><dl class="kv">
+    ${["X","Y","Z"].map((a,i)=>`<dt>${a}</dt><dd><b>${fmt(L.work?.[i])}</b> <span class="muted small">mach ${fmt(L.machine?.[i])}</span></dd>`).join("")}
+    <dt>Homed</dt><dd>${(L.homed||[]).map((x,i)=>(x?"✓":"✗")+"XYZ"[i]).join(" ")}</dd>
+    <dt>Modal</dt><dd class="small">${esc(L.modal)}</dd>
+    ${L.air_cut!=null?`<dt>Air cut</dt><dd>+${fmt(L.air_cut,1)} mm</dd>`:""}
+  </dl></div>`;
+  h+=`<div class="card"><h2>Tool &amp; spindle</h2><dl class="kv">
+    <dt>Tool</dt><dd><b>T${L.loaded_tool||"?"}</b>${L.tool!==L.loaded_tool?` <span class="muted">(selected T${L.tool})</span>`:""} ${esc(L.tool_description||"")}</dd>
+    <dt>Length offset</dt><dd>${fmt(L.tlo,4)}${L.tlo_wear?` <span class="muted">wear ${fmt(L.tlo_wear,3)}</span>`:""}${L.tool_measured?" ✓ measured":""}</dd>
+    <dt>Spindle</dt><dd>${esc(sp.state)} · ${fmt(sp.rpm,0)} rpm cmd${sp.override!==1?` (×${fmt(sp.override,2)})`:""}</dd>
+    <dt>VFD</dt><dd>${vf?`${fmt(vf.rpm,0)} rpm · ${fmt(vf.hz,1)} Hz · ${fmt(vf.amps,2)} A · ${fmt(vf.va,0)} VA`:'<span class="muted">no reading</span>'}</dd>
+    <dt>Coolant</dt><dd>${L.coolant?.flood?"flood ":""}${L.coolant?.mist?"mist":""}${!L.coolant?.flood&&!L.coolant?.mist?"off":""}</dd>
+  </dl></div>`;
+  const F=L.feed||{};
+  h+=`<div class="card"><h2>Feed &amp; overrides</h2><dl class="kv">
+    <dt>Feed</dt><dd><b>${fmt(F.actual,0)}</b> mm/min <span class="muted small">prog ${fmt(F.programmed,0)}</span></dd>
+    <dt>Feed override</dt><dd>${fmt(F.override*100,0)} %</dd>
+    <dt>Rapid override</dt><dd>${fmt(F.rapid_override*100,0)} %</dd>
+    <dt>Adaptive feed</dt><dd>${F.adaptive===1?"off":fmt(F.adaptive*100,0)+" %"}</dd>
+    <dt>Board</dt><dd class="small">${esc(L.board||"not connected")}</dd>
+  </dl></div>`;
+  h+=`<div class="card"><h2>Inputs</h2><div class="chips">${(L.inputs||[]).map(i=>`<span class="chip ${i.active?"on":""}">${esc(i.name)} ${i.active?"active":"off"}</span>`).join("")}</div>
+    ${L.last_probe?`<div class="note">Last probing: ${esc(L.last_probe)}</div>`:""}${L.tool_change?`<div class="note">Tool change: ${esc(L.tool_change)}</div>`:""}</div>`;
+  if(R&&R.ops&&R.ops.length){
+    h+=`<div class="card"><h2>Ops</h2><table><tr><th>#</th><th>Op</th><th>T</th><th>Lines</th><th></th></tr>${R.ops.map(o=>`<tr><td>${o.op}</td><td>${esc(o.name)}</td><td>${o.tool??""}</td><td class="small">${o.start}–${o.end}</td><td class="st-${o.state}">${o.state}${o.seconds!=null?` <span class="muted small">${clock(o.seconds)}</span>`:""}</td></tr>`).join("")}</table></div>`;
+  }
+  if(R)h+=`<div class="card full"><h2>Toolpath</h2>${pathControls("lc")}<canvas id="lc"></canvas></div>`;
+  h+=`<div class="card"><h2>Recent events</h2><div class="events">${(L.events||[]).map(evLine).join("")||'<span class="muted">none yet</span>'}</div></div>`;
+  h+=`<div class="card"><h2>Message log</h2><div class="events">${(L.log||[]).map(m=>`<div class="ev">${esc(m)}</div>`).join("")}</div></div>`;
+  h+=`</div><p class="note">${esc(L.rcnc)} · server ${esc(L.server)} · nothing on this page can move the machine, load a program or change a setting.</p>`;
+  const keepView=document.getElementById("lc")?saveView("lc"):null;
+  $("#main").innerHTML=h;
+  if(R){drawPath("lc",R.id,R.done_ranges,R.executing,keepView)}
+}
+function isDone(ranges,n){if(!ranges)return false;let lo=0,hi=ranges.length-1;while(lo<=hi){const m=(lo+hi)>>1,r=ranges[m];if(n<r[0])hi=m-1;else if(n>r[1])lo=m+1;else return true}return false}
+function evLine(e){
+  const t=`<span class="t">${hhmmss(e.t)}</span>`;let s="";
+  switch(e.ev){
+    case"log":s=esc(e.text);break;
+    case"run_start":s=`Run started: ${esc(e.program)}${e.start_line?` at line ${e.start_line}`:""}`;break;
+    case"run_end":s=`Run ended: <b class="r-${esc(e.result)}">${esc(e.result)}</b>${e.message?" — "+esc(e.message):""}; last done ${e.last_done??"–"}, executing ${e.executing??"–"}`;break;
+    case"op_start":s=`Op ${e.op} started: ${esc(e.name)}${e.tool!=null?` (T${e.tool})`:""}, lines ${e.start}–${e.end}`;break;
+    case"op_end":s=`Op ${e.op} ${e.completed?"done":"ended (not finished)"}: ${esc(e.name)}`;break;
+    case"alarm":s=`<b>Alarm</b>: ${esc(e.message)} — line ${e.executing??"–"} ${e.executing_text?"<code>"+esc(e.executing_text)+"</code>":""}`;break;
+    case"estop":s=`<b>E-stop</b>${e.input?" (input)":""} — line ${e.executing??"–"}`;break;
+    case"hold":s=e.on?`Feed hold at line ${e.executing??"–"}`:"Feed hold released";break;
+    case"pause":s=`Paused: ${esc(e.message)}`;break;
+    case"resume":s="Resumed";break;
+    case"tool_change":s=`Tool T${e.from} → T${e.to}${e.length!=null?`, length ${fmt(e.length,4)}`:""}`;break;
+    case"tool_measured":s=`T${e.tool} measured: length ${fmt(e.length,4)}${e.length_wear?`, wear ${fmt(e.length_wear,3)}`:""}`;break;
+    case"tool_length_offset":s=`G43 T${e.tool}: ${fmt(e.tlo,4)}${e.wear?` (wear ${fmt(e.wear,3)})`:""}`;break;
+    case"spindle_command":s=`Spindle ${esc(e.state)} ${fmt(e.rpm,0)} rpm`;break;
+    case"spindle":s=`Spindle ${fmt(e.commanded_rpm,0)} cmd / ${fmt(e.vfd_rpm,0)} VFD rpm, ${fmt(e.amps,2)} A`;break;
+    case"override":s=`Overrides: feed ${fmt(e.feed*100,0)} %, rapid ${fmt(e.rapid*100,0)} %, spindle ${fmt(e.spindle*100,0)} %`;break;
+    case"adaptive_feed":s=`Adaptive feed ${fmt(e.share*100,0)} %`;break;
+    case"probe":s=`Probe: ${esc(e.result)}`;break;
+    case"input":s=`${esc(e.name)} ${e.active?"active":"released"} (${esc(e.while)})`;break;
+    case"mode":s=`${esc(e.from)} → ${esc(e.to)}`;break;
+    case"controller_gap":s=`Controller stalled ${fmt(e.seconds,2)} s`;break;
+    case"crash":s=`<b>rcnc crashed</b>: ${esc(e.message)}`;break;
+    default:s=esc(e.ev)+" "+esc(JSON.stringify(Object.fromEntries(Object.entries(e).filter(([k])=>k!=="t"&&k!=="ev"))))}
+  const cls=e.ev==="log"?e.level:e.ev;
+  return `<div class="ev ${esc(cls)}">${t}${s}</div>`;
+}
+
+// ---------- runs ----------
+async function showRuns(){
+  $("#main").innerHTML=`<p class="muted">Loading…</p>`;
+  try{
+    const d=await get("/api/runs");
+    $("#hdrState").textContent="Runs";$("#hdrState").className="pill";$("#hdrAge").textContent="";
+    $("#main").innerHTML=`<div class="card"><h2>Runs (newest first)</h2>${d.note?`<p class="muted">${esc(d.note)}</p>`:""}
+      <div style="overflow-x:auto"><table><tr><th>Started</th><th>Program</th><th>Result</th><th>Time</th><th>Last done</th></tr>
+      ${d.runs.map(r=>`<tr class="click" data-id="${esc(r.id)}"><td class="small">${when(r.started)}</td><td>${esc(r.program)}</td><td class="r-${esc(r.result)}">${esc(r.result)}</td><td>${r.seconds!=null?clock(r.seconds):""}</td><td>${r.last_done??""}</td></tr>`).join("")||'<tr><td colspan="5" class="muted">No runs yet</td></tr>'}
+      </table></div></div>`;
+    document.querySelectorAll("tr.click").forEach(tr=>tr.onclick=()=>location.hash="#run="+encodeURIComponent(tr.dataset.id));
+  }catch(e){$("#main").innerHTML=`<div class="banner red">${esc(e.message)}</div>`}
+}
+// ---------- uploads ----------
+const size=b=>b>=1<<20?(b/1048576).toFixed(1)+" MB":b>=1024?(b/1024).toFixed(0)+" kB":b+" B";
+let upInfo=null;
+async function showUploads(){
+  $("#hdrState").textContent="Upload";$("#hdrState").className="pill";$("#hdrAge").textContent="";
+  $("#main").innerHTML=`<p class="muted">Loading…</p>`;
+  try{upInfo=await get("/api/uploads")}catch(e){$("#main").innerHTML=`<div class="banner red">${esc(e.message)}</div>`;return}
+  if(!upInfo.enabled){$("#main").innerHTML=`<div class="banner grey">${esc(upInfo.note)}</div>`;return}
+  const accept=upInfo.extensions.map(e=>"."+e).join(",");
+  $("#main").innerHTML=`<div class="grid">
+    <div class="card"><h2>Send files to the mill PC</h2>
+      <label class="drop" id="drop"><input type="file" id="pick" multiple accept="${esc(accept)}"><b>Choose files</b> or drop them here<div class="small muted" style="margin-top:6px">G-code, setup sheets, drawings and models, up to ${size(upInfo.max_bytes)} each</div></label>
+      <div id="queue"></div>
+      <p class="note">Files are only saved, into ${esc(upInfo.folder)}. A file whose name is taken is saved as “name (2)”, so nothing already there, or open in rcnc, is replaced. rcnc shows each upload; opening it and starting it is done at the machine.</p>
+    </div>
+    <div class="card"><h2>Uploaded (newest first)</h2><div id="upList"></div></div>
+  </div>`;
+  listUploads(upInfo.files);
+  const drop=$("#drop"),pick=$("#pick");
+  pick.onchange=()=>{sendAll([...pick.files]);pick.value=""};
+  drop.ondragover=e=>{e.preventDefault();drop.classList.add("over")};
+  drop.ondragleave=()=>drop.classList.remove("over");
+  drop.ondrop=e=>{e.preventDefault();drop.classList.remove("over");sendAll([...e.dataTransfer.files])};
+}
+function listUploads(files){
+  const el=$("#upList");if(!el)return;
+  el.innerHTML=files.length?`<div style="overflow-x:auto"><table><tr><th>File</th><th>Size</th><th>Uploaded</th></tr>${files.map(f=>`<tr><td><a href="/api/uploads/${encodeURIComponent(f.name)}">${esc(f.name)}</a></td><td>${size(f.bytes)}</td><td class="small">${when(f.t)}</td></tr>`).join("")}</table></div>`:`<p class="muted">Nothing uploaded yet</p>`;
+}
+async function sendAll(files){
+  for(const f of files){await sendOne(f)}
+  try{const d=await get("/api/uploads");listUploads(d.files)}catch(e){}
+}
+function sendOne(f){
+  return new Promise(done=>{
+    const row=document.createElement("div");row.className="up";
+    row.innerHTML=`<div>${esc(f.name)} <span class="muted small">${size(f.size)}</span> <span class="st"></span></div><div class="bar"><div style="width:0"></div></div>`;
+    $("#queue").prepend(row);
+    const st=row.querySelector(".st"),bar=row.querySelector(".bar>div");
+    const fail=m=>{row.classList.add("err");st.textContent=m;row.querySelector(".bar").remove();done()};
+    const ext=(f.name.split(".").pop()||"").toLowerCase();
+    if(!f.name.includes(".")||!upInfo.extensions.includes(ext))return fail("— not a kind of file taken");
+    if(f.size>upInfo.max_bytes)return fail("— too big");
+    if(!f.size)return fail("— empty");
+    const x=new XMLHttpRequest();
+    x.open("POST","/api/uploads/"+encodeURIComponent(f.name));
+    x.setRequestHeader(upInfo.header,"1");
+    x.upload.onprogress=e=>{if(e.lengthComputable)bar.style.width=(100*e.loaded/e.total).toFixed(0)+"%"};
+    x.onload=()=>{
+      let m=x.responseText;try{const j=JSON.parse(m);m=j.message||m;if(j.name&&j.name!==f.name)m+=` (saved as ${j.name})`}catch(e){}
+      if(x.status===201){row.classList.add("ok");st.textContent="— "+m;bar.style.width="100%";done()}else fail(`— ${x.status}: ${m.trim()}`)
+    };
+    x.onerror=()=>fail("— the connection dropped; nothing was saved");
+    x.send(f);
+  });
+}
+
+async function showRun(id){
+  $("#main").innerHTML=`<p class="muted">Loading…</p>`;
+  let R;try{R=await get("/api/runs/"+encodeURIComponent(id))}catch(e){$("#main").innerHTML=`<div class="banner red">${esc(e.message)}</div>`;return}
+  $("#hdrState").textContent=R.result;$("#hdrState").className="pill "+(R.result==="completed"?"Running":(["alarm","estop","crash","no end recorded"].includes(R.result)?"Alarm":"hold"));
+  $("#hdrAge").textContent=R.program||"";
+  let h=`<p><a href="#runs">← all runs</a></p>`;
+  const cls=R.result==="completed"?"green":(["stopped","quit"].includes(R.result)?"amber":"red");
+  h+=`<div class="banner ${cls}"><b>${esc(R.program)}</b>: <span class="r-${esc(R.result)}">${esc(R.result)}</span>${R.message?" — "+esc(R.message):""}</div>`;
+  if(R.truncated)h+=`<div class="banner amber">The journal's last record was cut short (a power cut while it was being written) and was left out.</div>`;
+  if(R.restart)h+=`<div class="banner amber">To carry on: restart at <b>line ${R.restart.line}</b>${R.restart.op!=null?`, in op ${R.restart.op} (${esc(R.restart.op_name)}): use “From here” on that op, or run from the line`:""}. ${esc(R.restart.note)}</div>`;
+  h+=`<div class="grid"><div class="card"><h2>Run</h2><dl class="kv">
+    <dt>Started</dt><dd>${when(R.started)}</dd><dt>Ended</dt><dd>${when(R.ended)}</dd><dt>Run time</dt><dd>${R.seconds!=null?clock(R.seconds):"–"}</dd>
+    <dt>Last line done</dt><dd><b style="color:var(--green)">${R.last_done??"–"}</b> of ${R.lines??"?"}</dd>
+    <dt>Executing at the end</dt><dd><b>${R.executing??"–"}</b></dd>
+    <dt>Lines done</dt><dd>${R.lines_done}</dd>
+    <dt>File</dt><dd class="small">${esc(R.path||R.program)}</dd><dt>Hash</dt><dd class="small">${esc(R.hash)}</dd>
+    <dt>rcnc</dt><dd class="small">${esc(R.start?.rcnc)}</dd>
+    <dt>Start state</dt><dd class="small">${esc(R.start?.coord_system)} · T${R.start?.loaded_tool} · TLO ${fmt(R.start?.tool_length_offset,4)}${R.start?.air_cut!=null?" · AIR CUT":""}</dd>
+  </dl><p class="small"><a href="/api/runs/${encodeURIComponent(id)}/journal" target="_blank">raw journal</a>${R.has_program?` · <a href="/api/runs/${encodeURIComponent(id)}/program" target="_blank">program as run</a>`:""}</p></div>`;
+  h+=`<div class="card"><h2>Ops</h2><table><tr><th>#</th><th>Op</th><th>T</th><th>Lines</th><th></th></tr>${(R.ops||[]).map(o=>`<tr><td>${o.op}</td><td>${esc(o.name)}</td><td>${o.tool??""}</td><td class="small">${o.start}–${o.end}</td><td class="st-${esc(o.state)}">${esc(o.state)}</td></tr>`).join("")}</table></div>`;
+  if(R.error){
+    h+=`<div class="card full"><h2>Where it stopped</h2>
+      ${R.error.gcode?.length?`<div class="code">${R.error.gcode.map(([n,t])=>`<div class="${n===R.executing?"exec":(isDone(R.done_ranges,n)?"done":"")}"><span class="n">${n}${n===R.executing?" ▶":""}</span>${esc(t)}</div>`).join("")}</div><p class="note">Green: done. ▶: the line executing when it stopped (not finished).</p>`:'<p class="muted">No copy of the program to show.</p>'}
+      <h2 style="margin-top:12px">Last events</h2><div class="events">${R.error.events.map(evLine).join("")}</div></div>`;
+  }
+  if(R.has_program)h+=`<div class="card full"><h2>Toolpath</h2>${pathControls("rc")}<canvas id="rc"></canvas></div>`;
+  h+=`<div class="card full"><h2>Timeline</h2><div class="row small" style="margin-bottom:6px"><label><input type="checkbox" id="tlAll"> show everything (inputs, modes, spindle commands)</label></div><div class="events" id="tl" style="max-height:520px"></div>${R.timeline_cut?`<p class="note">${R.timeline_cut} earlier events left out; see the raw journal.</p>`:""}</div></div>`;
+  $("#main").innerHTML=h;
+  const minor=new Set(["mode","input","spindle_command","coolant","homed","board","adaptive_feed","override","coord_system"]);
+  const tl=()=>{const all=$("#tlAll").checked;$("#tl").innerHTML=R.timeline.filter(e=>all||!minor.has(e.ev)).map(evLine).join("")};
+  $("#tlAll").onchange=tl;tl();
+  if(R.has_program)drawPath("rc",id,R.done_ranges,R.result==="completed"?null:R.executing,null);
+}
+
+// ---------- toolpath ----------
+function pathControls(id){return `<div class="row small" style="margin-bottom:6px"><select id="${id}v"><option value="iso">Iso</option><option value="top">Top</option><option value="front">Front</option></select><button id="${id}f">Fit</button><span class="legend"><span><i style="background:var(--green)"></i>done</span><span><i style="background:#596070"></i>not done</span><span><i style="background:var(--amber)"></i>executing</span><span><i style="background:#2f3a4d"></i>rapid</span></span></div>`}
+const views={};
+function saveView(id){return views[id]}
+async function drawPath(id,run,ranges,exec,keep){
+  const c=document.getElementById(id);if(!c)return;
+  let P=paths[run];
+  if(!P){try{P=paths[run]=await get(`/api/runs/${encodeURIComponent(run)}/toolpath`)}catch(e){paths[run]={points:[],error:String(e.message)};P=paths[run]}}
+  const sel=document.getElementById(id+"v"),fit=document.getElementById(id+"f");
+  const st=views[id]=keep||views[id]||{proj:"iso",zoom:1,dx:0,dy:0};
+  if(sel){sel.value=st.proj;sel.onchange=()=>{st.proj=sel.value;st.zoom=1;st.dx=st.dy=0;paint()};}
+  if(fit)fit.onclick=()=>{st.zoom=1;st.dx=st.dy=0;paint()};
+  function proj(x,y,z){if(st.proj==="top")return[x,-y];if(st.proj==="front")return[x,-z];return[(x-y)*0.866,(x+y)*0.5-z]}
+  function paint(){
+    const dpr=window.devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight;c.width=w*dpr;c.height=h*dpr;
+    const g=c.getContext("2d");g.setTransform(dpr,0,0,dpr,0,0);g.clearRect(0,0,w,h);
+    const p=P.points||[],S=P.stride||5;if(p.length<2*S){g.fillStyle="#8b92a0";g.fillText(P.error||"no moves",10,20);return}
+    let mnx=1e9,mny=1e9,mxx=-1e9,mxy=-1e9;
+    for(let i=0;i<p.length;i+=S){const[a,b]=proj(p[i],p[i+1],p[i+2]);if(a<mnx)mnx=a;if(a>mxx)mxx=a;if(b<mny)mny=b;if(b>mxy)mxy=b}
+    const sc=Math.min((w-20)/Math.max(mxx-mnx,1e-3),(h-20)/Math.max(mxy-mny,1e-3))*st.zoom;
+    const ox=w/2-(mnx+mxx)/2*sc+st.dx,oy=h/2-(mny+mxy)/2*sc+st.dy;
+    // draw in runs of the same colour
+    let prev=null,cur=null;g.lineWidth=1.2;
+    const colorOf=(line,rapid)=>line===exec?"#f0a830":rapid?"#2f3a4d":isDone(ranges,line)?"#3fb96b":"#596070";
+    for(let i=S;i<p.length;i+=S){
+      const col=colorOf(p[i+3],p[i+4]===1);
+      if(col!==cur){if(cur){g.stroke()}g.beginPath();g.strokeStyle=cur=col;const[a,b]=proj(p[i-S],p[i-S+1],p[i-S+2]);g.moveTo(ox+a*sc,oy+b*sc)}
+      const[a,b]=proj(p[i],p[i+1],p[i+2]);g.lineTo(ox+a*sc,oy+b*sc);
+    }
+    if(cur)g.stroke();
+    if(P.error){g.fillStyle="#f0a830";g.fillText(P.error,10,h-10)}
+  }
+  // pan with a drag, zoom with the wheel or two fingers
+  if(!c.dataset.wired){c.dataset.wired=1;let drag=null,pinch=null;
+    c.onwheel=e=>{e.preventDefault();st.zoom*=e.deltaY<0?1.2:1/1.2;c.repaint()};
+    c.onpointerdown=e=>{drag=[e.clientX,e.clientY];c.setPointerCapture(e.pointerId)};
+    c.onpointermove=e=>{if(!drag||pinch)return;st.dx+=e.clientX-drag[0];st.dy+=e.clientY-drag[1];drag=[e.clientX,e.clientY];c.repaint()};
+    c.onpointerup=()=>drag=null;
+    c.addEventListener("touchstart",e=>{if(e.touches.length===2)pinch=Math.hypot(e.touches[0].clientX-e.touches[1].clientX,e.touches[0].clientY-e.touches[1].clientY)},{passive:true});
+    c.addEventListener("touchmove",e=>{if(pinch&&e.touches.length===2){const d=Math.hypot(e.touches[0].clientX-e.touches[1].clientX,e.touches[0].clientY-e.touches[1].clientY);st.zoom*=d/pinch;pinch=d;c.repaint()}},{passive:true});
+    c.addEventListener("touchend",()=>pinch=null);
+  }
+  c.repaint=paint;paint();
+}
+route();
+</script>
+</body>
+</html>

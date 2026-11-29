@@ -17,6 +17,8 @@ blueskyt.workspace = true
 listen = { workspace = true, features = ["audio"] }
 # The spindle VFD's readings over a USB-RS485 adapter (does nothing without one).
 vfd = { workspace = true, features = ["serial"] }
+# The run journal and the read-only web monitor (snapshots in, nothing back).
+monitor.workspace = true
 eframe = "0.33"
 # Tool photos in the tool change window.
 egui_extras = { version = "0.33", default-features = false, features = ["file", "image"] }

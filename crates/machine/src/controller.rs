@@ -191,8 +191,12 @@ pub struct Snapshot {
     /// A wear-only G41/G42 (`(RCNC COMP WEAR)`) is on: the radius it offsets by, mm (negative: other side).
     pub comp_wear: Option<f64>,
     pub modal: String,
-    /// Line currently executing in the loaded program.
+    /// Line currently executing in the loaded program (0-based): the board's own line, from the segments it
+    /// has played (its queue count), or the line of the action (M0, M6, a dwell, a probe) waiting now.
     pub line: Option<usize>,
+    /// The furthest program line read ahead into the planner and the board's queue (0-based). Up to the
+    /// look-ahead (200 moves, ~0.25 s queued on the board) past `line`: it has *not* run yet.
+    pub queued_line: Option<usize>,
     pub program_name: Option<String>,
     pub program: Arc<String>,
     /// A run started partway (see [`crate::runfrom`]) is going: its start line, and the line it ends
@@ -323,6 +327,8 @@ struct Exec {
     /// Planner received the last move of the program/MDI.
     exhausted: bool,
     line: usize,
+    /// The furthest line handed to the planner (or run as an action).
+    queued: usize,
     /// An error found while reading ahead: the moves before it still run,
     /// then the alarm is raised with the machine at rest.
     fault: Option<String>,
@@ -1662,6 +1668,7 @@ impl Controller {
             wait: Wait::None,
             exhausted: false,
             line: 0,
+            queued: 0,
             fault: None,
         });
         self.mode = Mode::Running;
@@ -1731,6 +1738,7 @@ impl Controller {
             wait: Wait::None,
             exhausted: false,
             line: self.interp.pc(),
+            queued: self.interp.pc(),
             fault: None,
         });
         self.mode = Mode::Running;
@@ -2116,6 +2124,7 @@ impl Controller {
                     return;
                 }
                 exec.pending.pop_front();
+                exec.queued = line;
                 let blend = self.path_blend.unwrap_or(self.config.constant_velocity);
                 for mut m in moves {
                     m.continues |= blend;
@@ -2134,6 +2143,7 @@ impl Controller {
             }
             exec.pending.pop_front();
             exec.line = line;
+            exec.queued = line;
             self.action(line, op);
         }
     }
@@ -2403,6 +2413,10 @@ impl Controller {
             ),
             _ => None,
         };
+        let queued_line = match (&self.mode, &self.exec) {
+            (Mode::Running, Some(Exec { source: Source::Program, queued, .. })) => Some(*queued),
+            _ => None,
+        };
         let paused = match &self.exec {
             Some(Exec {
                 wait: Wait::Pause(msg) | Wait::ToolChange(msg),
@@ -2423,6 +2437,7 @@ impl Controller {
             comp_wear: st.comp_wear,
             modal: modal_text(&self.interp),
             line,
+            queued_line,
             program_name: self.program_name.clone(),
             program: self.program.clone(),
             run_window: self.interp.window().filter(|_| self.mode != Mode::Idle),
@@ -2592,6 +2607,30 @@ fn modal_text(interp: &Interpreter) -> String {
     )
 }
 
+/// Where the controller thread hands each cycle's snapshot to a reader on another thread, without ever
+/// waiting for it. One way only: the reader gets snapshots and has nothing to send back.
+pub struct SnapshotTap {
+    tx: mpsc::SyncSender<Arc<Snapshot>>,
+    dropped: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl SnapshotTap {
+    /// A tap holding up to `capacity` snapshots the reader hasn't taken yet (about 5 ms of the controller's
+    /// time each), the receiver, and the count of snapshots dropped because it was full.
+    pub fn new(capacity: usize) -> (SnapshotTap, mpsc::Receiver<Arc<Snapshot>>, Arc<std::sync::atomic::AtomicU64>) {
+        let (tx, rx) = mpsc::sync_channel(capacity.max(1));
+        let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        (SnapshotTap { tx, dropped: dropped.clone() }, rx, dropped)
+    }
+
+    /// Hand over a snapshot if there is room, else drop it. Never blocks.
+    pub fn offer(&self, snap: &Arc<Snapshot>) {
+        if let Err(mpsc::TrySendError::Full(_)) = self.tx.try_send(snap.clone()) {
+            self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 /// Handle to a controller running on its own thread.
 #[derive(Clone)]
 pub struct ControllerHandle {
@@ -2606,7 +2645,15 @@ pub struct ControllerHandle {
 }
 
 impl ControllerHandle {
-    pub fn spawn(mut controller: Controller) -> Self {
+    pub fn spawn(controller: Controller) -> Self {
+        Self::spawn_with_tap(controller, None)
+    }
+
+    /// Like [`spawn`](Self::spawn), and each cycle's snapshot is also offered to `tap` (the run journal and
+    /// the monitor). Offered with `try_send` only: when the receiver is slow or gone the snapshot is
+    /// dropped (and counted in [`SnapshotTap::dropped`]), so nothing at the other end can ever hold up the
+    /// controller. Nothing comes back the other way.
+    pub fn spawn_with_tap(mut controller: Controller, tap: Option<SnapshotTap>) -> Self {
         let (tx, rx) = mpsc::channel::<Command>();
         let (shutdown_tx, shutdown_rx) = mpsc::channel::<mpsc::SyncSender<()>>();
         let snapshot = Arc::new(RwLock::new(Arc::new(controller.snapshot())));
@@ -2661,6 +2708,9 @@ impl ControllerHandle {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| controller.snapshot())) {
                     Ok(snap) => {
                         let snap = Arc::new(snap);
+                        if let Some(tap) = &tap {
+                            tap.offer(&snap);
+                        }
                         match shared.write() {
                             Ok(mut s) => *s = snap,
                             Err(poisoned) => *poisoned.into_inner() = snap,
