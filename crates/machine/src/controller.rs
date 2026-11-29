@@ -81,6 +81,9 @@ pub enum Command {
         text: String,
     },
     CycleStart,
+    /// Start the loaded program partway: its start-up preamble, then from `start` (to `stop`, with the
+    /// epilogue there). Only from Idle, homed, for the program and tool in the spindle it was worked out for.
+    RunFrom(Box<crate::runfrom::RunFrom>),
     FeedHold,
     Stop,
     /// Set the active work offset so this axis reads zero.
@@ -192,6 +195,9 @@ pub struct Snapshot {
     pub line: Option<usize>,
     pub program_name: Option<String>,
     pub program: Arc<String>,
+    /// A run started partway (see [`crate::runfrom`]) is going: its start line, and the line it ends
+    /// before if it runs one op only.
+    pub run_window: Option<(usize, Option<usize>)>,
     pub feed_rate: f64,
     pub velocity: f64,
     pub hold: bool,
@@ -419,6 +425,9 @@ pub struct Controller {
     /// The probe or guarded move running now, watched from the status polls.
     probe_watch: Option<ProbeWatch>,
     macros: Arc<HashMap<u32, String>>,
+    /// The board's line when the last program action ran, until the board reports another (it has
+    /// played a move streamed since): before that its line is an old one.
+    board_line_after_action: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -493,6 +502,7 @@ impl Controller {
             routine_resume: None,
             probe_watch: None,
             macros: Arc::new(HashMap::new()),
+            board_line_after_action: None,
         }
         .with_interp_config()
     }
@@ -771,6 +781,7 @@ impl Controller {
                 self.program_name = Some(name);
             }
             Command::CycleStart => self.cycle_start(),
+            Command::RunFrom(run) => self.run_from(*run),
             Command::FeedHold => self.feed_hold(),
             Command::Note(msg) => self.info(msg),
             Command::Stop => self.stop(),
@@ -1703,21 +1714,55 @@ impl Controller {
                     self.path_blend = None;
                     self.probe_checks = None;
                 }
-                // a wear changed while the last program ran goes in before this one moves
-                self.apply_pending_wear();
-                self.sync_position();
-                self.exec = Some(Exec {
-                    source: Source::Program,
-                    pending: VecDeque::new(),
-                    wait: Wait::None,
-                    exhausted: false,
-                    line: self.interp.pc(),
-                    fault: None,
-                });
-                self.mode = Mode::Running;
+                self.begin_program();
             }
             _ => {}
         }
+    }
+
+    /// Run the program from the interpreter's next line.
+    fn begin_program(&mut self) {
+        // a wear changed while the last program ran goes in before this one moves
+        self.apply_pending_wear();
+        self.sync_position();
+        self.exec = Some(Exec {
+            source: Source::Program,
+            pending: VecDeque::new(),
+            wait: Wait::None,
+            exhausted: false,
+            line: self.interp.pc(),
+            fault: None,
+        });
+        self.mode = Mode::Running;
+    }
+
+    /// Start the program partway (see [`crate::runfrom`]): refused unless the machine is idle and homed and
+    /// the plan is for the loaded program and the tool in the spindle.
+    fn run_from(&mut self, run: crate::runfrom::RunFrom) {
+        let refuse = |c: &mut Self, why: String| c.info(format!("Start at line {} refused: {why}", run.start + 1));
+        if !self.is_ready() {
+            return refuse(self, "the machine must be idle (not running, paused, homing or in E-stop)".into());
+        }
+        if !Arc::ptr_eq(&run.program, &self.program) && *run.program != *self.program {
+            return refuse(self, "the program changed since it was worked out; open it again from the op list".into());
+        }
+        if run.loaded_tool != self.loaded_tool {
+            return refuse(self, format!("it was worked out with T{} in the spindle, and T{} is in now", run.loaded_tool, self.loaded_tool));
+        }
+        let unhomed: Vec<String> = (0..3).filter(|&a| self.config.axes[a].enabled && !self.homed[a]).map(|a| AXIS_LETTERS[a].to_string()).collect();
+        if !unhomed.is_empty() {
+            return refuse(self, format!("home the machine first ({} not homed): the start-up lifts Z in machine coordinates", unhomed.join(", ")));
+        }
+        if let Err(e) = self.interp.start_window(run.start, run.preamble, run.stop, run.epilogue) {
+            return refuse(self, e);
+        }
+        self.path_blend = None;
+        self.probe_checks = None;
+        match run.stop {
+            Some(stop) => self.info(format!("Starting at line {}, ending before line {}", run.start + 1, stop + 1)),
+            None => self.info(format!("Starting at line {}, to the end", run.start + 1)),
+        }
+        self.begin_program();
     }
 
     /// Stop, slowing down first: an abort at full speed can lose steps.
@@ -1821,6 +1866,9 @@ impl Controller {
             Ok(s) => {
                 self.status = s;
                 self.poll_failures = 0;
+                if self.board_line_after_action.is_some_and(|l| l != self.status.line) {
+                    self.board_line_after_action = None;
+                }
             }
             Err(e) => {
                 // One missed reply is not a lost link; try again next cycle.
@@ -2098,6 +2146,7 @@ impl Controller {
     }
 
     fn action(&mut self, line: usize, op: Op) {
+        self.board_line_after_action = Some(self.status.line);
         let now = self.clock.now();
         let wait = match op {
             Op::Dwell { seconds } => Wait::Until(now + seconds),
@@ -2343,7 +2392,10 @@ impl Controller {
                     ..
                 }),
             ) => Some(
-                if matches!(wait, Wait::None) && !self.generator.is_empty() {
+                // the line the board plays (also while a non-motion op waits behind the look-ahead, and
+                // once it has played the last move), unless it has played nothing since the last action:
+                // then that action's line
+                if matches!(wait, Wait::None | Wait::Motion) && self.board_line_after_action.is_none() {
                     self.status.line
                 } else {
                     *line
@@ -2373,6 +2425,7 @@ impl Controller {
             line,
             program_name: self.program_name.clone(),
             program: self.program.clone(),
+            run_window: self.interp.window().filter(|_| self.mode != Mode::Idle),
             feed_rate: st.feed,
             velocity: self.generator.speed() * 60.0,
             hold: self.generator.hold || (self.mode == Mode::Running && self.generator.feed_override == 0.0),

@@ -2,7 +2,7 @@
 //! path with an orbiting orthographic camera.
 
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Shape, Stroke, Vec2};
-use gcode::{Axes, Interpreter, Op};
+use gcode::{Axes, Op};
 use machine::planner::op_to_moves;
 
 #[derive(Debug, Clone, Copy)]
@@ -21,37 +21,14 @@ pub struct Toolpath {
     pub error: Option<String>,
     pub feed_length: f64,
     pub rapid_length: f64,
+    /// The program's operations, with each one's tool, work offset and estimated time.
+    pub ops: Vec<machine::runfrom::ProgramOp>,
 }
 
 /// What the controller knows that changes how a program runs: tools,
 /// offsets, macros and where the machine is. Without it G43 H and G41 D stop
 /// the preview, and G53 moves are drawn in the wrong place.
-#[derive(Clone, Default)]
-pub struct Setup {
-    pub tools: std::collections::BTreeMap<u32, gcode::Tool>,
-    pub params: std::collections::BTreeMap<u32, f64>,
-    pub coord_system: usize,
-    pub tool: u32,
-    pub tool_length_offset: f64,
-    pub macros: std::collections::HashMap<u32, String>,
-    pub machine: Axes,
-    pub spindle_reversible: bool,
-}
-
-impl Setup {
-    pub fn from_snapshot(s: &machine::Snapshot) -> Self {
-        Setup {
-            tools: s.tools.clone(),
-            params: s.params.clone(),
-            coord_system: s.coord_system,
-            tool: s.tool,
-            tool_length_offset: s.tool_length_offset,
-            macros: (*s.macros).clone(),
-            machine: s.machine,
-            spindle_reversible: s.spindle_reversible,
-        }
-    }
-}
+pub use machine::runfrom::Setup;
 
 /// Lines the preview reads at most, so a program that loops forever (a big
 /// M98 L count) can't keep its thread busy for good.
@@ -59,12 +36,18 @@ const MAX_STEPS: usize = 5_000_000;
 
 impl Toolpath {
     /// Build on a thread of its own; the result comes on the receiver.
-    pub fn build_in_background(text: std::sync::Arc<String>, setup: Setup, ctx: egui::Context) -> std::sync::mpsc::Receiver<Toolpath> {
+    pub fn build_in_background(
+        text: std::sync::Arc<String>,
+        setup: Setup,
+        config: machine::MachineConfig,
+        ctx: egui::Context,
+    ) -> std::sync::mpsc::Receiver<Toolpath> {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("preview".into())
             .spawn(move || {
-                let path = Toolpath::build(&text, &setup);
+                let mut path = Toolpath::build(&text, &setup);
+                path.ops = machine::runfrom::index(&text, &setup, &config).0;
                 let _ = tx.send(path);
                 ctx.request_repaint();
             })
@@ -75,17 +58,7 @@ impl Toolpath {
     /// The path in work coordinates (the active offsets at each move), as
     /// the controller would run it from `setup`.
     pub fn build(text: &str, setup: &Setup) -> Self {
-        let mut interp = Interpreter::new(text);
-        interp.tools = setup.tools.clone();
-        for (&k, &v) in &setup.params {
-            interp.params.set(k, v);
-        }
-        interp.state.coord_system = setup.coord_system;
-        interp.state.tool = setup.tool;
-        interp.state.tool_length_offset = setup.tool_length_offset;
-        interp.macros = setup.macros.clone();
-        interp.spindle_reversible = setup.spindle_reversible;
-        interp.position = setup.machine;
+        let mut interp = setup.interpreter(text);
         let mut path = Toolpath {
             min: [f64::MAX; 3],
             max: [f64::MIN; 3],

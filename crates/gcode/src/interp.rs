@@ -592,6 +592,16 @@ impl Default for ModalState {
     }
 }
 
+/// A run that starts partway through the program (see [`Interpreter::start_window`]).
+struct Window {
+    /// Lines run first, before the program's own from `start`: the state the program has there.
+    prelude: std::collections::VecDeque<String>,
+    start: usize,
+    /// The run ends before this line (None: at the program's end), with `epilogue` run there.
+    stop: Option<usize>,
+    epilogue: std::collections::VecDeque<String>,
+}
+
 struct Frame {
     return_line: usize,
     start_line: usize,
@@ -643,6 +653,8 @@ pub struct Interpreter {
     /// Work rotation in the XY plane, degrees counter-clockwise, about the work origin (G68-style): set from
     /// a probing routine that measured the part turned (Find bores), for the rest of that program.
     rotation: f64,
+    /// A run from partway through the program, if one was started.
+    window: Option<Window>,
 }
 
 /// Work coordinates of a machine position with the program offset `off` and a work rotation of `rotation`
@@ -693,6 +705,7 @@ impl Interpreter {
             g92_suspended: None,
             f_on_line: false,
             rotation: 0.0,
+            window: None,
         }
     }
 
@@ -797,6 +810,55 @@ impl Interpreter {
         self.macro_rest.clear();
         self.macro_depth = 0;
         self.finished = false;
+        self.window = None;
+    }
+
+    /// Run from line `start` (0-based) instead of the top: the `prelude` lines first (they put the
+    /// machine in the state the program has at `start`), then the program from `start`. With `stop`, the
+    /// run ends before that line, running the `epilogue` lines there instead of the rest. Prelude steps
+    /// report line `start`, epilogue steps the line before `stop`, so line numbers stay the program's.
+    /// Rewinding ends the window. Programs with subprograms can't be started partway.
+    pub fn start_window(&mut self, start: usize, prelude: Vec<String>, stop: Option<usize>, epilogue: Vec<String>) -> Result<(), String> {
+        if start >= self.lines.len() {
+            return Err(format!("line {} is past the end of the program", start + 1));
+        }
+        if stop.is_some_and(|s| s <= start) {
+            return Err("the run would end before it starts".into());
+        }
+        if self.lines.iter().any(|l| code_words(&l.to_ascii_uppercase().split(['(', ';']).next().unwrap_or_default().to_string()).iter().any(|(c, v)| *c == 'M' && (*v == 98.0 || *v == 99.0))) {
+            return Err("this program calls subprograms (M98): it can only run from the top".into());
+        }
+        self.rewind();
+        self.pc = start;
+        self.window = Some(Window { prelude: prelude.into(), start, stop, epilogue: epilogue.into() });
+        Ok(())
+    }
+
+    /// The window being run: its start line and the line it stops before, if any.
+    pub fn window(&self) -> Option<(usize, Option<usize>)> {
+        self.window.as_ref().map(|w| (w.start, w.stop))
+    }
+
+    /// A window's stop line has been reached (outside any subprogram).
+    fn at_window_stop(&self) -> bool {
+        self.window.as_ref().is_some_and(|w| w.stop.is_some_and(|s| self.pc >= s)) && self.stack.is_empty()
+    }
+
+    /// Run one prelude or epilogue line, reported as program line `line`.
+    fn extra_step(&mut self, line: usize, text: &str) -> Result<Step, Error> {
+        self.exec_line = line;
+        let err = |m: String| Error { line, message: format!("start-up line '{text}': {m}") };
+        let block = parse_line(text, &self.params).map_err(err)?;
+        let ops = self.execute(&block).map_err(err)?;
+        if ops.iter().any(|op| matches!(op, Op::ProgramEnd)) {
+            self.finished = true;
+        }
+        Ok(Step { line, ops })
+    }
+
+    /// Program line `line` (0-based) as loaded.
+    pub fn line_text(&self, line: usize) -> Option<&str> {
+        self.lines.get(line).map(String::as_str)
     }
 
     pub fn line_count(&self) -> usize {
@@ -867,7 +929,17 @@ impl Interpreter {
     }
 
     pub fn is_finished(&self) -> bool {
-        (self.finished || self.pc >= self.lines.len()) && self.macro_rest.is_empty()
+        if !self.macro_rest.is_empty() {
+            return false;
+        }
+        if self.finished {
+            return true;
+        }
+        match &self.window {
+            Some(w) if !w.prelude.is_empty() => false,
+            Some(w) if self.at_window_stop() => w.epilogue.is_empty(),
+            _ => self.pc >= self.lines.len(),
+        }
     }
 
     /// Offset from program to machine coordinates for the active state.
@@ -905,6 +977,26 @@ impl Interpreter {
     /// Execute the next program line. `None` once the program has ended.
     pub fn next_step(&mut self) -> Result<Option<Step>, Error> {
         if let Some(step) = self.resume_macro()? {
+            return Ok(Some(step));
+        }
+        if let Some(w) = &mut self.window {
+            if let Some(text) = w.prelude.pop_front() {
+                let start = w.start;
+                return self.extra_step(start, &text).map(Some);
+            }
+        }
+        if !self.finished && self.at_window_stop() {
+            let w = self.window.as_mut().expect("in a window");
+            let line = w.stop.unwrap_or(1).saturating_sub(1);
+            let Some(text) = w.epilogue.pop_front() else {
+                self.finished = true;
+                return Ok(None);
+            };
+            let mut step = self.extra_step(line, &text)?;
+            if self.is_finished() && !step.ops.iter().any(|op| matches!(op, Op::ProgramEnd)) {
+                step.ops.push(Op::ProgramEnd);
+                self.finished = true;
+            }
             return Ok(Some(step));
         }
         if self.is_finished() {
@@ -2539,5 +2631,60 @@ M30");
         // after T3: no Find bores, so the bores stop isn't one
         let seg = i.probe_segment(8);
         assert_eq!(seg, ProbeSegment { find_stock: true, ..Default::default() });
+    }
+
+    #[test]
+    fn a_window_runs_its_prelude_then_the_program_from_its_start_then_its_epilogue() {
+        let mut i = Interpreter::new("G0 X1\nG0 X2\nG0 X3\nG0 X4\nG0 X5\nM30");
+        i.start_window(2, vec!["G0 Y7".into(), "S100 M3".into()], Some(4), vec!["G0 Z9".into(), "M30".into()]).unwrap();
+        assert_eq!(i.window(), Some((2, Some(4))));
+        let steps = i.run_to_end(100).unwrap();
+        let lines: Vec<usize> = steps.iter().map(|s| s.line).collect();
+        // prelude steps report the start line, epilogue steps the op's last line
+        assert_eq!(lines, vec![2, 2, 2, 3, 3, 3]);
+        let to = |s: &Step| match &s.ops[0] {
+            Op::Rapid { to } => [to[0], to[1], to[2]],
+            op => panic!("{op:?}"),
+        };
+        assert_eq!(to(&steps[0]), [0.0, 7.0, 0.0]);
+        assert!(matches!(steps[1].ops[0], Op::Spindle { state: Spindle::Cw, rpm } if rpm == 100.0));
+        assert_eq!(to(&steps[2]), [3.0, 7.0, 0.0]);
+        assert_eq!(to(&steps[3]), [4.0, 7.0, 0.0]);
+        assert_eq!(to(&steps[4]), [4.0, 7.0, 9.0]);
+        assert!(steps[5].ops.contains(&Op::ProgramEnd));
+        assert!(i.is_finished());
+        // line 5 (X5) never ran; a rewind ends the window: the whole program again
+        i.rewind();
+        assert_eq!(i.window(), None);
+        assert_eq!(i.run_to_end(100).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn a_window_to_the_end_finishes_with_the_program() {
+        let mut i = Interpreter::new("G0 X1\nG0 X2\nG0 X3");
+        i.start_window(1, vec!["G0 Y1".into()], None, vec![]).unwrap();
+        let steps = i.run_to_end(100).unwrap();
+        assert_eq!(steps.iter().map(|s| s.line).collect::<Vec<_>>(), vec![1, 1, 2]);
+        assert!(steps.last().unwrap().ops.contains(&Op::ProgramEnd));
+        // an empty epilogue still ends there
+        let mut i = Interpreter::new("G0 X1\nG0 X2\nG0 X3");
+        i.start_window(0, vec![], Some(2), vec![]).unwrap();
+        let steps = i.run_to_end(100).unwrap();
+        assert_eq!(steps.iter().map(|s| s.line).collect::<Vec<_>>(), vec![0, 1]);
+        assert!(steps.last().unwrap().ops.contains(&Op::ProgramEnd));
+    }
+
+    #[test]
+    fn a_window_is_refused_where_it_cant_work() {
+        let mut i = Interpreter::new("G0 X1\nM98 P100\nM30\nO100\nG0 X2\nM99");
+        assert!(i.start_window(0, vec![], None, vec![]).unwrap_err().contains("subprograms"));
+        let mut i = Interpreter::new("G0 X1\nG0 X2");
+        assert!(i.start_window(5, vec![], None, vec![]).is_err());
+        assert!(i.start_window(1, vec![], Some(1), vec![]).is_err());
+        // a bad prelude line fails at the start line, saying which
+        i.start_window(1, vec!["G0 X1 G1".into(), "Q".into()], None, vec![]).unwrap();
+        let e = i.run_to_end(10).unwrap_err();
+        assert_eq!(e.line, 1);
+        assert!(e.message.contains("start-up line"), "{e}");
     }
 }

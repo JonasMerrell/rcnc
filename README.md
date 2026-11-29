@@ -31,6 +31,15 @@ rcnc listens on `127.0.0.1:7350` for programs from a CAD/CAM app:
 
 cad-rust-app's **Send to rcnc** button uses this, with its rcnc (Mach3-dialect) post.
 
+## Operations: start partway
+
+The Program page lists the loaded program's **operations**: each one's name, tool, lines and estimated time, with the running op highlighted. rCAD files are split at their `(<name> - <kind>)` comments, each op taking in the station switch or pause just before it (or at `(RCNC OP …)` lines, see `docs/rcad-op-marker.md`). Other files are split at their tool changes.
+
+- **From here** starts at an op and runs to the end. **Only** runs that one op, then lifts Z to the top and turns the spindle and coolant off.
+- Before anything moves, a window shows the start-up G-code rcnc wrote for that line. It changes the tool through the usual M6 routine if the wrong one is in. Then it lifts Z with `G53 G0 Z0` and starts the spindle and waits for it to spin up. Then it rapids to the op's first X/Y and comes down to the Z the program travels at. Last, it sets the program's own modes at that line: units, plane, G90/G91, feed mode and F, work offset and Z reference, tool length offset, spindle, coolant and G61/G64.
+- In that window you tick the op, the tool, the work offset and the first move before **Start**. It also lists what isn't run again: Find stock and Find bores before the op are skipped, and the offsets they set are used as they are now, with no work rotation.
+- The buttons are off while running or paused, disconnected, in E-stop, during a tool change, and until the machine is homed.
+
 ## Setup sheets
 
 The centre area switches between the toolpath and the program's **setup sheet**, an HTML page from the CAM (stock, work zero, fixtures, tools). A sheet comes with a program sent over the CAM link, or is found next to an opened file: `part.html`, `part.htm` or `part setup sheet.html` for `part.nc`. **Open sheet…** picks one by hand. The sheet reloads when its file changes.

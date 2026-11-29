@@ -16,6 +16,7 @@ pub mod ears;
 mod change;
 mod findstock;
 mod inputs;
+mod ops;
 mod pages;
 mod shims;
 mod toolchange;
@@ -138,6 +139,10 @@ pub struct App {
     /// Cycle Start was pressed on a program with `(RCNC REQUIRE_SHIM …)` lines: these, until the operator
     /// says the shims are in (or cancels).
     confirm_shims: Option<Vec<String>>,
+    /// "From here" or "Only" was pressed in the op index: the confirm window.
+    run_from: Option<ops::RunFromDialog>,
+    /// Scroll the listing to this line once (an op picked in the op index).
+    scroll_to_line: Option<usize>,
     /// A tool's "Change" button was pressed: this tool, until the operator confirms (or cancels).
     confirm_tool_change: Option<u32>,
     /// Quit was confirmed: let the window close.
@@ -207,6 +212,8 @@ impl App {
             program_lines: (0, Vec::new()),
             confirm_quit: false,
             confirm_shims: None,
+            run_from: None,
+            scroll_to_line: None,
             confirm_tool_change: None,
             quitting: false,
             ears: ears::Ears::new(),
@@ -434,15 +441,24 @@ impl App {
 
     /// Cycle Start once the shims (if any) are confirmed.
     fn cycle_start_now(&mut self) {
+        if self.guard_refuses() {
+            return;
+        }
+        self.machine.send(Command::CycleStart);
+    }
+
+    /// From Idle, a program that asks for the listening feed hold (`(RCNC REQUIRE_GUARD)`) can't start while
+    /// it can't work: says why in the log.
+    fn guard_refuses(&mut self) -> bool {
         if ears::requires_guard(&self.snap.program) && matches!(self.snap.mode, machine::Mode::Idle) {
             if let Err(why) = self.ears.guard_ready() {
                 self.machine.send(Command::Note(format!(
                     "Cycle Start refused: this program needs the listening feed hold (it asks with (RCNC REQUIRE_GUARD)), but {why}. Settings -> Listening"
                 )));
-                return;
+                return true;
             }
         }
-        self.machine.send(Command::CycleStart);
+        false
     }
 
     fn start_jog(&mut self, axis: usize, positive: bool) {
@@ -496,6 +512,7 @@ impl eframe::App for App {
         self.keyboard(ctx);
         self.guard_close(ctx);
         self.shim_check(ctx);
+        self.run_from_window(ctx);
         self.tool_change_confirm(ctx);
         if self.alive.1.elapsed() > std::time::Duration::from_millis(500) {
             egui::TopBottomPanel::top("dead")
@@ -729,6 +746,7 @@ impl App {
             self.toolpath_next = Some(Toolpath::build_in_background(
                 self.snap.program.clone(),
                 preview::Setup::from_snapshot(&self.snap),
+                self.snap.config.clone(),
                 ctx.clone(),
             ));
         }
@@ -1064,6 +1082,8 @@ impl App {
             );
         }
         ui.add_space(6.0);
+        self.op_index(ui);
+        ui.add_space(4.0);
         let id = Self::program_id(&s);
         if self.program_lines.0 != id {
             self.program_lines = (id, line_starts(&s.program));
@@ -1083,6 +1103,8 @@ impl App {
                 let mut area = ScrollArea::vertical().auto_shrink([false, false]);
                 if let (true, Some(line)) = (self.follow_line, s.line) {
                     area = area.vertical_scroll_offset((line as f32 * row_h - 120.0).max(0.0));
+                } else if let Some(line) = self.scroll_to_line.take() {
+                    area = area.vertical_scroll_offset((line as f32 * row_h - 40.0).max(0.0));
                 }
                 area.show_rows(ui, row_h, line_count, |ui, range| {
                     for i in range {
