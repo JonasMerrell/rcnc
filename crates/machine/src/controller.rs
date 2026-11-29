@@ -2156,7 +2156,7 @@ impl Controller {
                 }
                 Wait::None
             }
-            Op::ToolChange { tool } if self.config.tool_change.guided && self.config.probe.is_some() => {
+            Op::ToolChange { tool } if self.config.guided_tool_change() => {
                 if tool == self.loaded_tool {
                     self.info(format!("T{tool} is already loaded"));
                     // not measured again: a wear changed since its touch-off goes in now, at rest

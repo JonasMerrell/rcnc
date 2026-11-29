@@ -13,6 +13,7 @@ use crate::preview::{self, Camera, Toolpath};
 use crate::sheet::{self, Sheets, SheetView};
 
 pub mod ears;
+mod change;
 mod findstock;
 mod inputs;
 mod pages;
@@ -137,6 +138,8 @@ pub struct App {
     /// Cycle Start was pressed on a program with `(RCNC REQUIRE_SHIM …)` lines: these, until the operator
     /// says the shims are in (or cancels).
     confirm_shims: Option<Vec<String>>,
+    /// A tool's "Change" button was pressed: this tool, until the operator confirms (or cancels).
+    confirm_tool_change: Option<u32>,
     /// Quit was confirmed: let the window close.
     quitting: bool,
     /// The microphone, if there is one.
@@ -204,6 +207,7 @@ impl App {
             program_lines: (0, Vec::new()),
             confirm_quit: false,
             confirm_shims: None,
+            confirm_tool_change: None,
             quitting: false,
             ears: ears::Ears::new(),
             vfd: vfd::SpindleVfd::new(),
@@ -492,6 +496,7 @@ impl eframe::App for App {
         self.keyboard(ctx);
         self.guard_close(ctx);
         self.shim_check(ctx);
+        self.tool_change_confirm(ctx);
         if self.alive.1.elapsed() > std::time::Duration::from_millis(500) {
             egui::TopBottomPanel::top("dead")
                 .frame(egui::Frame::new().fill(RED).inner_margin(Margin::symmetric(14, 8)))
