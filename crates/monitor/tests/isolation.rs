@@ -104,7 +104,9 @@ fn hung_web_clients_cannot_hold_up_the_controller_or_the_monitor() {
         hung.push(s);
     }
     std::thread::sleep(Duration::from_millis(300));
-    assert!(mon.shared.connections() >= 7, "the hung clients hold {} server threads", mon.shared.connections());
+    // the silent ones hold a thread each until the timeout. The unread answers may too, or not: Windows can
+    // take a whole 70 MB answer into the socket's buffer, and then that thread is done.
+    assert!(mon.shared.connections() >= 4, "the hung clients hold {} server threads", mon.shared.connections());
     // the server still answers others, and the monitor still follows the machine
     let live = get("/api/live");
     assert!(live.starts_with("HTTP/1.1 200"), "{}", &live[..live.len().min(200)]);
