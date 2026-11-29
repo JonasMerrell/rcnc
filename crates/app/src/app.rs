@@ -18,6 +18,7 @@ mod findstock;
 mod inputs;
 mod ops;
 mod pages;
+mod remote;
 mod shims;
 mod toolchange;
 mod vfd;
@@ -151,6 +152,8 @@ pub struct App {
     ears: ears::Ears,
     /// The spindle VFD over RS-485, if the adapter is there.
     vfd: vfd::SpindleVfd,
+    /// The run journal and the read-only remote monitor.
+    remote: remote::Remote,
 }
 
 impl App {
@@ -159,6 +162,7 @@ impl App {
         machine: ControllerHandle,
         sheets: Arc<Sheets>,
         web_data: std::path::PathBuf,
+        monitor: Arc<monitor::Monitor>,
     ) -> Self {
         apply_theme(&cc.egui_ctx);
         egui_extras::install_image_loaders(&cc.egui_ctx);
@@ -218,6 +222,7 @@ impl App {
             quitting: false,
             ears: ears::Ears::new(),
             vfd: vfd::SpindleVfd::new(),
+            remote: remote::Remote::new(monitor),
         }
     }
 
@@ -503,6 +508,7 @@ impl eframe::App for App {
         self.picked(ctx);
         let program = self.program_file.as_ref().map(|p| p.0.clone());
         self.vfd.poll(&self.snap, program.as_deref(), &self.machine);
+        self.remote.poll(program.as_deref(), &self.vfd);
         self.ears.vfd_rpm = self.vfd.rpm();
         self.ears.poll(&self.snap, program.as_deref(), &self.machine);
         if self.ears.listening() || self.vfd.connected() {

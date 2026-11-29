@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/gcode", "crates/machine", "crates/blueskyt", "crates/listen", "crates/vfd", "crates/app"]
+members = ["crates/gcode", "crates/machine", "crates/blueskyt", "crates/listen", "crates/vfd", "crates/monitor", "crates/app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,7 @@ machine = { path = "crates/machine", package = "cnc-machine" }
 blueskyt = { path = "crates/blueskyt", package = "cnc-blueskyt" }
 listen = { path = "crates/listen", package = "cnc-listen" }
 vfd = { path = "crates/vfd", package = "cnc-vfd" }
+monitor = { path = "crates/monitor", package = "cnc-monitor" }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

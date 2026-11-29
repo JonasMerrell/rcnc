@@ -12,9 +12,9 @@ pub mod sim;
 pub mod store;
 
 pub use backend::{Backend, BoardInfo, Outputs, Status};
-pub use config::{AxisConfig, Input, InputRow, MachineConfig, BOARD_INPUT_PINS, ToolChangeSettings, WashDownSettings};
+pub use config::{AxisConfig, Input, InputRow, MachineConfig, MonitorSettings, BOARD_INPUT_PINS, ToolChangeSettings, WashDownSettings};
 pub use controller::{
-    CalibrateStage, CalibrateView, Command, HomeTestView, home_test_stats, ProbeCalShape, ProbeCalStage, ProbeCalTarget, ProbeCalView, Controller, ControllerHandle, FindStockStage, FindStockView, FindViseStage, FindViseView, ProbeChecksView, ProbeRetryView, Mode, Snapshot, StockFound, ToolChangeStage,
+    CalibrateStage, CalibrateView, Command, HomeTestView, home_test_stats, ProbeCalShape, ProbeCalStage, ProbeCalTarget, ProbeCalView, Controller, ControllerHandle, SnapshotTap, FindStockStage, FindStockView, FindViseStage, FindViseView, ProbeChecksView, ProbeRetryView, Mode, Snapshot, StockFound, ToolChangeStage,
     ToolChangeView, STOCK_REFERENCE,
 };
 pub use probing::{FindStockSettings, ProbeCalibration, ViseLocation, ViseSettings, ProbeJob, ProbeSettings, ToolSetter, ZReference};
