@@ -200,6 +200,21 @@ mod tests {
     }
 
     #[test]
+    fn keeps_tool_wear_and_loads_tables_from_before_it() {
+        let dir = std::env::temp_dir().join(format!("rcnc-store-wear-{}", std::process::id()));
+        let path = dir.join("state.json");
+        let mut s = SavedState::default();
+        s.tools.insert(3, Tool { length: 41.5, length_wear: -0.02, diameter_wear: 0.01, ..Default::default() });
+        save(&path, &s).unwrap();
+        assert_eq!(load::<SavedState>(&path).unwrap().unwrap().tools[&3].length_wear, -0.02);
+        // a tool table saved before the wear fields existed
+        std::fs::write(&path, r#"{"tools": {"3": {"length": 41.5, "diameter": 6.0, "description": "6 mm flat"}}, "params": {}}"#).unwrap();
+        let t = &load::<SavedState>(&path).unwrap().unwrap().tools[&3];
+        assert_eq!((t.length, t.diameter, t.length_wear, t.diameter_wear), (41.5, 6.0, 0.0, 0.0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn sets_aside_unreadable_files() {
         let dir = std::env::temp_dir().join(format!("rcnc-store-bad-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

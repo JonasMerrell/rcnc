@@ -24,6 +24,7 @@ mod hometest;
 mod toolchange;
 mod vise;
 mod wash;
+mod wear;
 pub use calibrate::{CalibrateStage, CalibrateView};
 pub use hometest::{stats as home_test_stats, HomeTestView};
 pub use probecal::{ProbeCalShape, ProbeCalStage, ProbeCalTarget, ProbeCalView};
@@ -92,8 +93,12 @@ pub enum Command {
     SetSpindleOverride(f64),
     SetJogSpeed(f64),
     SetSoftLimits(bool),
-    /// Add or replace a tool-table entry; `None` removes it.
+    /// Add or replace a tool-table entry; `None` removes it. An existing tool keeps its wear: that's
+    /// set by `SetToolWear` only.
     SetTool(u32, Option<Tool>),
+    /// Set a tool's length and/or diameter wear, mm (`None`: unchanged), within ±`Tool::WEAR_LIMIT`.
+    /// Allowed while a program runs: it applies at the next tool change, touch-off or G43, never mid-move.
+    SetToolWear { tool: u32, length: Option<f64>, diameter: Option<f64> },
     /// Set the offsets of a work coordinate system (0 = G54 .. 5 = G59).
     SetWorkOffset { system: usize, offset: Axes },
     /// Replace the machine configuration. Reconnects the board so it gets the new settings.
@@ -176,6 +181,10 @@ pub struct Snapshot {
     pub coord_system: usize,
     pub tool: u32,
     pub tool_length_offset: f64,
+    /// The length wear in `tool_length_offset` (from G43).
+    pub tlo_wear: f64,
+    /// The loaded tool's length wear in work Z now (from its setter touch-off): tool, wear mm.
+    pub z_wear: Option<(u32, f64)>,
     pub modal: String,
     /// Line currently executing in the loaded program.
     pub line: Option<usize>,
@@ -378,6 +387,8 @@ pub struct Controller {
     pub(crate) tool_measured: bool,
     /// Machine Z of the last setter touch of the tool in the spindle.
     pub(crate) setter_hit: Option<f64>,
+    /// The length wear the setter touch-offs put into work Z.
+    z_wear: Option<wear::ZWear>,
     /// The Z reference that zeroes each work offset (G54…G59), once a program or Find stock named one: every
     /// tool measured sets Z in all of them, so one program can cut in two vise stations (G54 and G55).
     pub(crate) cs_references: [Option<String>; 6],
@@ -466,6 +477,7 @@ impl Controller {
             last_probe: None,
             tool_measured: false,
             setter_hit: None,
+            z_wear: None,
             cs_references: Default::default(),
             jog_return: None,
             air_cut: None,
@@ -795,10 +807,18 @@ impl Controller {
                     return self.info("Stop the machine (or pause at M0/M6) before changing the tool table");
                 }
                 match tool {
-                    Some(t) => {
-                        // Keep an active G43 offset in step with an edited length.
+                    Some(mut t) => {
+                        // the wear is SetToolWear's, never overwritten by a whole-tool edit
+                        if let Some(old) = self.interp.tools.get(&n) {
+                            t.length_wear = old.length_wear;
+                            t.diameter_wear = old.diameter_wear;
+                        } else {
+                            t.length_wear = 0.0;
+                            t.diameter_wear = 0.0;
+                        }
+                        // Keep an active G43 offset in step with an edited length (its wear as G43 took it).
                         if self.interp.state.tlo_tool == Some(n) {
-                            self.interp.state.tool_length_offset = t.length;
+                            self.interp.state.tool_length_offset = t.length + self.interp.state.tlo_wear;
                         }
                         self.interp.tools.insert(n, t);
                     }
@@ -807,6 +827,7 @@ impl Controller {
                     }
                 }
             }
+            Command::SetToolWear { tool, length, diameter } => self.set_tool_wear(tool, length, diameter),
             Command::SetWorkOffset { system, offset } => {
                 if system < 6 && !matches!(self.mode, Mode::Running) {
                     self.interp.params.set_coord_offset(system, offset);
@@ -1207,7 +1228,7 @@ impl Controller {
         for cs in (0..6).filter(|c| *c != active) {
             let Some(name) = self.cs_references[cs].clone() else { continue };
             let Some(top) = self.config.probing.setter.references.iter().find(|r| r.name == name).map(|r| r.setter_top) else { continue };
-            self.set_work_axis_in(cs, 2, hit, top);
+            self.setter_zero_in(cs, hit, top);
             set.push(54 + cs as u32);
         }
         set
@@ -1680,6 +1701,8 @@ impl Controller {
                     self.path_blend = None;
                     self.probe_checks = None;
                 }
+                // a wear changed while the last program ran goes in before this one moves
+                self.apply_pending_wear();
                 self.sync_position();
                 self.exec = Some(Exec {
                     source: Source::Program,
@@ -2134,6 +2157,8 @@ impl Controller {
             Op::ToolChange { tool } if self.config.tool_change.guided && self.config.probe.is_some() => {
                 if tool == self.loaded_tool {
                     self.info(format!("T{tool} is already loaded"));
+                    // not measured again: a wear changed since its touch-off goes in now, at rest
+                    self.apply_pending_wear();
                     Wait::None
                 } else {
                     let program = matches!(&self.exec, Some(Exec { source: Source::Program, .. }));
@@ -2194,7 +2219,7 @@ impl Controller {
                 // a tool already measured is zeroed on it now (a second work offset named after the tool change)
                 if let (true, Some(hit)) = (self.tool_measured, self.setter_hit) {
                     let top = self.config.probing.setter.top();
-                    self.set_work_axis(2, hit, top);
+                    self.setter_zero(hit, top);
                     self.info(format!("Z zero for this work offset and the tools measured from now on: the {name} reference"));
                 } else {
                     self.info(format!("Z zero for the tools measured from now on: the {name} reference"));
@@ -2339,6 +2364,8 @@ impl Controller {
             coord_system: st.coord_system,
             tool: st.tool,
             tool_length_offset: st.tool_length_offset,
+            tlo_wear: st.tlo_wear,
+            z_wear: self.z_wear_in_effect(),
             modal: modal_text(&self.interp),
             line,
             program_name: self.program_name.clone(),
@@ -3308,6 +3335,84 @@ mod tests {
         // The table (sim probe plane) is at machine Z30, so Z30 now reads 13.31.
         assert!(close(s.work[2] - s.machine[2], 13.31 - 30.0), "{:?} {:?}", s.work, s.machine);
         assert!(close(s.machine[2], 40.0));
+    }
+
+    #[test]
+    fn length_wear_goes_into_the_touch_off_and_is_kept() {
+        let (mut c, clock) = probing_setup();
+        let mut config = MachineConfig::dmc2();
+        config.probing.setter = crate::probing::ToolSetter { x: 50.0, y: 50.0, travel_z: 120.0, offset: 13.31, reference: String::new(), ..Default::default() };
+        c.handle(Command::SetConfig(Box::new(config)));
+        c.loaded_tool = 3;
+        c.handle(Command::SetTool(3, Some(Tool { diameter: 6.0, ..Default::default() })));
+        c.handle(Command::SetToolWear { tool: 3, length: Some(0.1), diameter: None });
+        c.handle(Command::Probe(ProbeJob::ToolTouchOff));
+        run_until_idle(&mut c, &clock, 60.0);
+        let s = c.snapshot();
+        // + wear: Z zero 0.1 higher, so the setter (sim table at machine Z30) reads 0.1 lower
+        assert!(close(s.work[2] - s.machine[2], 13.31 - 30.0 - 0.1), "{:?} {:?}", s.work, s.machine);
+        assert_eq!(s.z_wear, Some((3, 0.1)));
+        assert!(s.log.iter().any(|l| l.contains("T3 length wear +0.100 mm applied")), "{:?}", s.log);
+
+        // idle: a new wear goes into Z zero at once
+        c.handle(Command::SetToolWear { tool: 3, length: Some(-0.2), diameter: None });
+        let s = c.snapshot();
+        assert!(close(s.work[2] - s.machine[2], 13.31 - 30.0 + 0.2), "{:?} {:?}", s.work, s.machine);
+        assert_eq!(s.z_wear, Some((3, -0.2)));
+        assert!(s.log.iter().any(|l| l.contains("T3 length wear +0.100 → -0.200 mm")), "{:?}", s.log);
+        assert!(s.log.iter().any(|l| l.contains("now in effect: Z zero (G54) moved -0.300 mm")), "{:?}", s.log);
+
+        // out of range: refused, nothing changes
+        c.handle(Command::SetToolWear { tool: 3, length: Some(1.5), diameter: None });
+        c.handle(Command::SetToolWear { tool: 3, length: None, diameter: Some(-3.0) });
+        let s = c.snapshot();
+        assert_eq!((s.tools[&3].length_wear, s.tools[&3].diameter_wear), (-0.2, 0.0));
+        assert_eq!(s.log.iter().filter(|l| l.contains("wear refused")).count(), 2, "{:?}", s.log);
+        assert!(close(s.work[2] - s.machine[2], 13.31 - 30.0 + 0.2));
+
+        // editing the tool keeps its wear, and so does measuring it again
+        c.handle(Command::SetTool(3, Some(Tool { diameter: 6.35, description: "new".into(), ..Default::default() })));
+        assert_eq!(c.snapshot().tools[&3].length_wear, -0.2);
+        c.handle(Command::Probe(ProbeJob::ToolTouchOff));
+        run_until_idle(&mut c, &clock, 60.0);
+        let s = c.snapshot();
+        assert!(close(s.work[2] - s.machine[2], 13.31 - 30.0 + 0.2), "{:?} {:?}", s.work, s.machine);
+        assert_eq!(s.tools[&3].length_wear, -0.2);
+
+        // cleared
+        c.handle(Command::SetToolWear { tool: 3, length: Some(0.0), diameter: None });
+        let s = c.snapshot();
+        assert!(close(s.work[2] - s.machine[2], 13.31 - 30.0), "{:?} {:?}", s.work, s.machine);
+        assert_eq!(s.z_wear, Some((3, 0.0)));
+    }
+
+    #[test]
+    fn a_wear_change_while_running_waits_for_the_next_tool_change() {
+        let (mut c, clock) = guided_setup();
+        c.interp.tools.insert(3, Tool { diameter: 6.0, ..Default::default() });
+        // set while the change waits for the tool: the touch-off takes it
+        c.handle(Command::SetToolWear { tool: 3, length: Some(0.05), diameter: None });
+        c.handle(Command::CycleStart);
+        run_tool_change_to(&mut c, &clock, None);
+        let s = c.snapshot();
+        assert_eq!(s.mode, Mode::Running);
+        assert!(close(s.work[2], 110.0), "same work Z: {:?}", s.work);
+        assert!(close(s.machine[2], 126.69 + 0.05), "{:?}", s.machine);
+        assert_eq!(s.z_wear, Some((3, 0.05)));
+
+        // set mid-program: nothing moves now
+        let z0 = c.interp.params.coord_offset(0)[2];
+        c.handle(Command::SetToolWear { tool: 3, length: Some(0.02), diameter: None });
+        let s = c.snapshot();
+        assert!(close(c.interp.params.coord_offset(0)[2], z0));
+        assert_eq!(s.z_wear, Some((3, 0.05)), "still the old wear");
+        assert!(s.log.iter().any(|l| l.contains("+0.050 → +0.020 mm; it applies at the next tool change")), "{:?}", s.log);
+        // the program's next M6 for the same tool, at rest, puts it in
+        run_until_idle(&mut c, &clock, 30.0);
+        let s = c.snapshot();
+        assert!(s.log.iter().any(|l| l.contains("T3 is already loaded")), "{:?}", s.log);
+        assert!(close(c.interp.params.coord_offset(0)[2], z0 - 0.03), "{} {z0}", c.interp.params.coord_offset(0)[2]);
+        assert_eq!(s.z_wear, Some((3, 0.02)));
     }
 
     #[test]
