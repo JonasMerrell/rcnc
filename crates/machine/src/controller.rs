@@ -185,6 +185,8 @@ pub struct Snapshot {
     pub tlo_wear: f64,
     /// The loaded tool's length wear in work Z now (from its setter touch-off): tool, wear mm.
     pub z_wear: Option<(u32, f64)>,
+    /// A wear-only G41/G42 (`(RCNC COMP WEAR)`) is on: the radius it offsets by, mm (negative: other side).
+    pub comp_wear: Option<f64>,
     pub modal: String,
     /// Line currently executing in the loaded program.
     pub line: Option<usize>,
@@ -2366,6 +2368,7 @@ impl Controller {
             tool_length_offset: st.tool_length_offset,
             tlo_wear: st.tlo_wear,
             z_wear: self.z_wear_in_effect(),
+            comp_wear: st.comp_wear,
             modal: modal_text(&self.interp),
             line,
             program_name: self.program_name.clone(),
@@ -2523,9 +2526,11 @@ fn modal_text(interp: &Interpreter) -> String {
     let units = if st.units == Units::Mm { "G21" } else { "G20" };
     let dist = if st.absolute { "G90" } else { "G91" };
     let feed = if st.inverse_time { "G93" } else { "G94" };
-    let comp = match st.cutter_comp {
-        410 => " G41",
-        420 => " G42",
+    let comp = match (st.cutter_comp, st.comp_wear.is_some()) {
+        (410, false) => " G41",
+        (420, false) => " G42",
+        (410, true) => " G41 wear",
+        (420, true) => " G42 wear",
         _ => "",
     };
     format!(

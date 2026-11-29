@@ -416,6 +416,71 @@ mod tests {
         );
     }
 
+    fn wear_path(program: &str, wear: f64) -> Result<Vec<(f64, f64, bool)>, String> {
+        let mut i = Interpreter::new(program);
+        i.tools.insert(1, Tool { diameter: 6.0, diameter_wear: wear, ..Default::default() });
+        let steps = i.run_to_end(10_000).map_err(|e| e.message)?;
+        Ok(steps
+            .into_iter()
+            .flat_map(|s| s.ops)
+            .filter_map(|op| match op {
+                Op::Linear { to, .. } | Op::Rapid { to } => Some((to[0], to[1], false)),
+                Op::Arc { to, .. } => Some((to[0], to[1], true)),
+                _ => None,
+            })
+            .map(|(x, y, a)| ((x * 1000.0).round() / 1000.0, (y * 1000.0).round() / 1000.0, a))
+            .collect())
+    }
+
+    /// The square as a wear-only compensated path.
+    fn centre_square(g: &str) -> String {
+        SQUARE.replace("G1 X0 Y0 F100", &format!("{g} D1 G1 X0 Y0 F100 (RCNC COMP WEAR)"))
+    }
+
+    #[test]
+    fn wear_mode_offsets_by_the_wear_only() {
+        // + 0.04 wear (the cutter cuts 0.04 bigger): 0.02 further from the wall, on G41's side (inside the square)
+        let p = wear_path(&centre_square("G41"), 0.04).unwrap();
+        assert_eq!(p[1..], [(0.0, 0.02, false), (19.98, 0.02, false), (19.98, 19.98, false), (0.02, 19.98, false), (0.02, 0.0, false), (-10.0, 0.0, false)]);
+        // − wear: 0.02 to the other side, with outside corner arcs there
+        let p = wear_path(&centre_square("G41"), -0.04).unwrap();
+        assert_eq!(p[1], (0.0, -0.02, false));
+        assert_eq!(p[2], (20.0, -0.02, false));
+        assert!(p[3].2, "outside corner arc on the other side: {p:?}");
+        // no wear: the programmed path exactly
+        let p = wear_path(&centre_square("G42"), 0.0).unwrap();
+        assert_eq!(p, path(SQUARE).unwrap());
+        // the nominal diameter never counts in wear mode
+        let p = wear_path(&centre_square("G42"), 0.1).unwrap();
+        assert_eq!(p[1], (0.0, -0.05, false));
+    }
+
+    #[test]
+    fn wear_mode_is_on_its_line_only_and_ends_with_g40() {
+        let mut i = Interpreter::new("M30");
+        i.tools.insert(1, Tool { diameter: 6.0, diameter_wear: 0.04, ..Default::default() });
+        i.execute_line("G0 X-10 Y0").unwrap();
+        i.execute_line("G41 D1 G1 X0 Y0 F100 (rcnc comp wear)").unwrap();
+        assert_eq!(i.state.comp_wear, Some(0.02));
+        i.execute_line("G40 G1 X-10").unwrap();
+        assert_eq!(i.state.comp_wear, None);
+        // a wear edit goes in at the next wear-only G41/G42, not into the one running
+        i.execute_line("G41 D1 G1 X0 Y0 (RCNC COMP WEAR)").unwrap();
+        i.tools.get_mut(&1).unwrap().diameter_wear = -0.06;
+        i.execute_line("G1 X20").unwrap();
+        assert_eq!(i.state.comp_wear, Some(0.02));
+        i.execute_line("G40 G1 X30").unwrap();
+        i.execute_line("G42 D1 G1 X40 (RCNC COMP WEAR)").unwrap();
+        assert_eq!(i.state.comp_wear, Some(-0.03));
+        i.execute_line("G40 G1 X50").unwrap();
+        // a plain G41 is the full radius, as before
+        i.execute_line("G41 D1 G1 X0 Y0").unwrap();
+        assert_eq!(i.state.comp_wear, None);
+        // a tool not in the table has no wear: no offset, no error
+        let p = path(&SQUARE.replace("G1 X0 Y0 F100", "G41 D7 G1 X0 Y0 F100 (RCNC COMP WEAR)")).unwrap();
+        assert_eq!(p, path(SQUARE).unwrap());
+    }
+
     #[test]
     fn arcs_are_offset_and_checked() {
         // Half circle radius 10 around (10,0), clockwise over the top; G42 keeps the

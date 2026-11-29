@@ -81,8 +81,8 @@ pub struct Tool {
     /// Kept when the tool is measured again. Applied by G43 (length + wear) and by rcnc's setter touch-off,
     /// which sets work Z as if the tool were this much longer. Within ±[`Tool::WEAR_LIMIT`].
     pub length_wear: f64,
-    /// Diameter wear, mm (`+`: the cutter cuts bigger than its nominal diameter). Stored for a later cutter
-    /// comp of the wear; nothing applies it yet. Within ±[`Tool::WEAR_LIMIT`].
+    /// Diameter wear, mm (`+`: the cutter cuts bigger than its nominal diameter). Applied only by a wear-only
+    /// G41/G42 (`(RCNC COMP WEAR)`, on a tool-centre path), as `diameter_wear / 2`. Within ±[`Tool::WEAR_LIMIT`].
     pub diameter_wear: f64,
 }
 
@@ -281,6 +281,14 @@ pub struct StockRequest {
     /// that side of it, but the jaw's X comes from the saved Find vise
     /// location instead of a touch; the stock's face is checked against it.
     pub vise: Option<f64>,
+}
+
+/// The comment on a G41/G42 line that makes it wear-only: `G41 D3 (RCNC COMP WEAR)`. The path is already
+/// the tool centre; the comp offsets it by the tool's `diameter_wear / 2` only.
+pub const COMP_WEAR: &str = "RCNC COMP WEAR";
+
+fn is_comp_wear(comment: &str) -> bool {
+    comment.trim().trim_end_matches(')').trim().eq_ignore_ascii_case(COMP_WEAR)
 }
 
 /// The reference named in an `(RCNC Z_REFERENCE <name>)` comment.
@@ -537,6 +545,9 @@ pub struct ModalState {
     pub next_tool: u32,
     /// 400, 410 or 420 for G40/G41/G42.
     pub cutter_comp: u32,
+    /// The active G41/G42 is wear-only (`(RCNC COMP WEAR)`): the radius it offsets by, mm, from the tool's
+    /// `diameter_wear` (negative: towards the other side). None: off, or a full-radius G41/G42.
+    pub comp_wear: Option<f64>,
     canned: CannedSticky,
 }
 
@@ -575,6 +586,7 @@ impl Default for ModalState {
             tool: 0,
             next_tool: 0,
             cutter_comp: 400,
+            comp_wear: None,
             canned: CannedSticky::default(),
         }
     }
@@ -779,6 +791,7 @@ impl Interpreter {
         self.comp = None;
         self.comp_change = None;
         self.state.cutter_comp = 400;
+        self.state.comp_wear = None;
         self.pc = 0;
         self.stack.clear();
         self.macro_rest.clear();
@@ -1155,6 +1168,7 @@ impl Interpreter {
                 190 => self.state.plane = Plane::YZ,
                 400 => {
                     self.state.cutter_comp = 400;
+                    self.state.comp_wear = None;
                     self.comp_change = Some(None);
                 }
                 410 | 420 => {
@@ -1162,16 +1176,28 @@ impl Interpreter {
                         return Err("cutter compensation needs the XY plane (G17)".into());
                     }
                     let d = b.get('D').map(|d| d as u32).unwrap_or(self.state.tool);
-                    let diameter = if d == 0 {
-                        0.0
+                    let left = *g == 410;
+                    let (left, radius) = if b.comments.iter().any(|c| is_comp_wear(c)) {
+                        // The path is the tool centre already (rCAD's rcnc post): offset by the wear only. A tool
+                        // not in the table has no wear. Taken now, so a wear edit applies at the next G41/G42.
+                        let r = if d == 0 { 0.0 } else { self.tools.get(&d).map_or(0.0, |t| t.diameter_wear / 2.0) };
+                        self.state.comp_wear = Some(r);
+                        // a cutter smaller than nominal (− wear) goes nearer the wall: the other side
+                        if r < 0.0 { (!left, -r) } else { (left, r) }
                     } else {
-                        self.tools
-                            .get(&d)
-                            .map(|t| t.diameter)
-                            .ok_or_else(|| format!("tool {d} is not in the tool table (needed for G41/G42 D{d})"))?
+                        let diameter = if d == 0 {
+                            0.0
+                        } else {
+                            self.tools
+                                .get(&d)
+                                .map(|t| t.diameter)
+                                .ok_or_else(|| format!("tool {d} is not in the tool table (needed for G41/G42 D{d})"))?
+                        };
+                        self.state.comp_wear = None;
+                        (left, diameter / 2.0)
                     };
                     self.state.cutter_comp = *g;
-                    self.comp_change = Some(Some((*g == 410, diameter / 2.0)));
+                    self.comp_change = Some(Some((left, radius)));
                 }
                 430 => {
                     let h = b.get('H').map(|h| h as u32).unwrap_or(self.state.tool);
@@ -1336,6 +1362,7 @@ impl Interpreter {
         self.state.canned = CannedSticky::default();
         self.state.return_to_r = false;
         self.state.cutter_comp = 400;
+        self.state.comp_wear = None;
         self.g92_suspended = None;
         self.rotation = 0.0;
     }

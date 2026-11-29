@@ -1,6 +1,9 @@
 //! Tool length wear: a per-tool Z correction on top of the measured length (`Tool::length_wear`, `+` lifts
 //! the tool, `−` cuts deeper).
 //!
+//! (Diameter wear, `Tool::diameter_wear`, is the interpreter's: a wear-only G41/G42, `(RCNC COMP WEAR)`,
+//! offsets the tool-centre path by half of it, taken when that G41/G42 runs. Set here, clamped and logged.)
+//!
 //! rCAD's rcnc post sends no G43: the tool change measures each tool on the setter and sets work Z from it.
 //! So the wear goes in there: every setter touch-off sets work Z as if the tool were `length_wear` longer.
 //! G43 H<n> (MDI, other posts) applies length + wear too.
@@ -99,16 +102,18 @@ impl Controller {
             changes.push(format!("length wear {} → {} mm", signed(entry.length_wear), signed(t.length_wear)));
         }
         if t.diameter_wear != entry.diameter_wear {
-            changes.push(format!("diameter wear {} → {} mm (stored, not applied yet)", signed(entry.diameter_wear), signed(t.diameter_wear)));
+            changes.push(format!("diameter wear {} → {} mm", signed(entry.diameter_wear), signed(t.diameter_wear)));
         }
+        let (z_changed, d_changed) = (t.length_wear != entry.length_wear, t.diameter_wear != entry.diameter_wear);
         self.interp.tools.insert(tool, t);
         let pending = self.z_wear.as_ref().is_some_and(|z| z.tool == tool && z.tool == self.loaded_tool) && !self.at_rest_for_wear();
-        let when = if self.interp.state.tlo_tool == Some(tool) || pending {
+        let when = if z_changed && (self.interp.state.tlo_tool == Some(tool) || pending) {
             "; it applies at the next tool change, touch-off or G43, never mid-move"
         } else {
             ""
         };
-        self.info(format!("T{tool} {}{when}", changes.join(", ")));
+        let d_when = if d_changed { "; diameter wear applies at the next wear-only G41/G42 (RCNC COMP WEAR)" } else { "" };
+        self.info(format!("T{tool} {}{when}{d_when}", changes.join(", ")));
         if self.at_rest_for_wear() {
             self.apply_pending_wear();
         }
