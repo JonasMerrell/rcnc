@@ -7,6 +7,7 @@ pub mod controller;
 pub mod mach3;
 pub mod planner;
 pub mod probing;
+pub mod runfrom;
 pub mod sim;
 pub mod store;
 
