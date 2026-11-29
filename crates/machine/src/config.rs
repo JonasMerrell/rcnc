@@ -383,6 +383,18 @@ impl MachineConfig {
         Some(if lo <= hi { want.clamp(lo, hi) } else { x.home_position })
     }
 
+    /// M6 runs the guided tool change (raise Z, bed back, measure on the setter, come back) rather than
+    /// just pausing for the operator: it needs guided on and a probe input for the setter.
+    pub fn guided_tool_change(&self) -> bool {
+        self.tool_change.guided && self.probe.is_some()
+    }
+
+    /// The axes the guided tool change moves to machine positions are homed (Y and Z, and X when it
+    /// moves X): unhomed, those positions mean nothing and the change refuses to start.
+    pub fn tool_change_homed(&self, homed: &[bool; 6]) -> bool {
+        homed[1] && homed[2] && (self.change_x().is_none() || homed[0])
+    }
+
     /// Machine Y the tool change moves the bed to: by default the tool
     /// setter's Y (Jonas: that puts the bed where the spindle is easy to reach).
     pub fn change_y(&self) -> f64 {

@@ -429,13 +429,16 @@ pub(crate) fn touch_off(c: &mut Controller, s: &ProbeSettings, hit: f64) -> Vec<
     let t = &s.setter;
     // the active work offset's own reference if a program named one for it, else the setter's
     let (name, top) = c.offset_reference().unwrap_or((t.active().map(|r| r.name.clone()), t.top()));
-    c.set_work_axis(2, hit, top);
+    // the tool's length wear goes into each Z zero it sets
+    c.forget_z_wear();
+    c.setter_zero(hit, top);
     c.tool_measured = true;
     c.setter_hit = Some(hit);
     let others = c.zero_other_offsets(hit);
     let on = name.map(|n| format!(" on the {}", n.to_lowercase())).unwrap_or_default();
     let also = if others.is_empty() { String::new() } else { format!(" (also {})", others.iter().map(|g| format!("G{g}")).collect::<Vec<_>>().join(", ")) };
-    c.report(format!("Tool touched off: Z zero set{on}{also}, setter top at Z{}", fmt(top)));
+    let wear = c.z_wear_set().filter(|(_, w)| *w != 0.0).map(|(t, w)| format!(", T{t} length wear {w:+.3} mm applied")).unwrap_or_default();
+    c.report(format!("Tool touched off: Z zero set{on}{also}, setter top at Z{}{wear}", fmt(top)));
     // Retract, but no higher than the travel height.
     let to = (hit + t.retract).min(t.travel_z.max(hit));
     vec![Step::MoveTo { axis: 2, to, feed: s.travel_feed, guarded: false }]

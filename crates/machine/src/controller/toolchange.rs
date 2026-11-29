@@ -107,7 +107,7 @@ impl Controller {
         let tc = self.config.tool_change.clone();
         // The change position is in machine coordinates: they mean nothing unhomed.
         let change_x = self.config.change_x();
-        if !(self.homed[1] && self.homed[2] && (change_x.is_none() || self.homed[0])) {
+        if !self.config.tool_change_homed(&self.homed) {
             return self.raise("Home the machine before a tool change: its position is in machine coordinates");
         }
         let change_y = self.config.change_y();

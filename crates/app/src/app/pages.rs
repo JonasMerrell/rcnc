@@ -6,6 +6,7 @@ use gcode::{Tool, AXIS_LETTERS};
 use machine::{mach3, store, Command, MachineConfig, Mode, ProbeCalShape, ProbeCalTarget, ProbeCalibration, ProbeJob};
 
 use super::palette::*;
+use super::change::ChangeButton;
 use super::{section_title, App};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,6 +80,7 @@ impl App {
                         ui.add_sized([w, 18.0], egui::Label::new(RichText::new(h).color(MUTED).strong()));
                     }
                 });
+                let mut change_to = None;
                 for (n, tool) in &s.tools {
                     let mut t = tool.clone();
                     let mut changed = false;
@@ -89,6 +91,26 @@ impl App {
                             [tw, 22.0],
                             egui::Label::new(RichText::new(format!("T{n}")).strong().color(if current { GREEN } else { TEXT })),
                         );
+                        // the tool change a program's M6 runs, after a confirmation
+                        match super::change::change_button(&s, *n) {
+                            ChangeButton::InSpindle => {
+                                ui.add_sized([nw, 22.0], egui::Label::new(RichText::new("In spindle").color(GREEN).strong()))
+                                    .on_hover_text(format!("T{n} is the tool in the spindle"));
+                            }
+                            state => {
+                                let ready = state == ChangeButton::Ready;
+                                let b = ui
+                                    .add_enabled_ui(ready, |ui| ui.add_sized([nw, 22.0], Button::new(format!("Change to T{n}"))))
+                                    .inner;
+                                let b = match state {
+                                    ChangeButton::Blocked(why) => b.on_disabled_hover_text(why),
+                                    _ => b.on_hover_text(format!("Runs the tool change to T{n}, as M6 would in a program (asks first)")),
+                                };
+                                if b.clicked() {
+                                    change_to = Some(*n);
+                                }
+                            }
+                        }
                         for v in [&mut t.diameter, &mut t.length] {
                             changed |= ui
                                 .add_sized([nw, 22.0], DragValue::new(v).speed(0.01).max_decimals(4).suffix(" mm"))
@@ -152,6 +174,9 @@ impl App {
                         self.machine.send(Command::SetTool(*n, Some(t)));
                     }
                 }
+                if let Some(n) = change_to {
+                    self.ask_tool_change(n);
+                }
                 ui.horizontal(|ui| {
                     let next = s.tools.keys().max().map(|m| m + 1).unwrap_or(1);
                     if self.draft.new_tool == 0 || s.tools.contains_key(&self.draft.new_tool) {
@@ -164,6 +189,8 @@ impl App {
                     }
                 });
             });
+            ui.add_space(12.0);
+            self.wear_section(ui);
             ui.add_space(12.0);
             section_title(ui, "Z zero");
             if let Some(job) = z_reference_buttons(ui, &s) {
@@ -261,12 +288,15 @@ impl App {
             }
             ui.label("Load T");
             ui.add(DragValue::new(&mut self.draft.change_to).range(1..=999));
-            if ui
-                .add_enabled(idle, Button::new("Change tool"))
-                .on_hover_text("Runs the tool change now, as M6 would in a program")
-                .clicked()
-            {
-                self.machine.send(Command::Mdi(format!("T{} M6", self.draft.change_to)));
+            let state = super::change::change_button(&s, self.draft.change_to);
+            let b = ui.add_enabled(state == ChangeButton::Ready, Button::new("Change tool"));
+            let b = match state {
+                ChangeButton::Blocked(why) => b.on_disabled_hover_text(why),
+                ChangeButton::InSpindle => b.on_disabled_hover_text(format!("T{} is already in the spindle", self.draft.change_to)),
+                ChangeButton::Ready => b.on_hover_text("Runs the tool change now, as M6 would in a program (asks first)"),
+            };
+            if b.clicked() {
+                self.ask_tool_change(self.draft.change_to);
             }
         });
         ui.add_space(4.0);
@@ -403,7 +433,11 @@ impl App {
             });
         }
         ui.label(
-            RichText::new(format!("Tool length offset {:.3} mm (T{})", s.tool_length_offset, s.tool))
+            RichText::new(if s.tlo_wear != 0.0 {
+                format!("Tool length offset {:.3} mm (T{}, wear {:+.3} included)", s.tool_length_offset, s.tool, s.tlo_wear)
+            } else {
+                format!("Tool length offset {:.3} mm (T{})", s.tool_length_offset, s.tool)
+            })
                 .size(12.0)
                 .color(MUTED),
         );

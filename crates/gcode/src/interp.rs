@@ -77,6 +77,13 @@ pub struct Tool {
     /// and damping ratio, for rCAD's chatter model.
     pub mode_hz: f64,
     pub mode_zeta: f64,
+    /// Length (Z) wear, mm, on top of the measured length; `+` lifts the tool (it cuts higher), `−` lowers it.
+    /// Kept when the tool is measured again. Applied by G43 (length + wear) and by rcnc's setter touch-off,
+    /// which sets work Z as if the tool were this much longer. Within ±[`Tool::WEAR_LIMIT`].
+    pub length_wear: f64,
+    /// Diameter wear, mm (`+`: the cutter cuts bigger than its nominal diameter). Applied only by a wear-only
+    /// G41/G42 (`(RCNC COMP WEAR)`, on a tool-centre path), as `diameter_wear / 2`. Within ±[`Tool::WEAR_LIMIT`].
+    pub diameter_wear: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -119,6 +126,23 @@ impl ToolKind {
 }
 
 impl Tool {
+    /// The largest wear (length or diameter) accepted, mm: anything bigger is a mistake or a new tool.
+    pub const WEAR_LIMIT: f64 = 1.0;
+
+    /// The length G43 applies: the measured length plus its wear.
+    pub fn effective_length(&self) -> f64 {
+        self.length + self.length_wear
+    }
+
+    /// `wear` if it's a sane wear value (finite, within ±[`Tool::WEAR_LIMIT`]), rounded to 0.1 µm.
+    pub fn check_wear(wear: f64) -> Result<f64, String> {
+        if !wear.is_finite() || wear.abs() > Self::WEAR_LIMIT + 1e-9 {
+            return Err(format!("wear {wear} mm is outside ±{} mm", Self::WEAR_LIMIT));
+        }
+        let w = (wear * 1e4).round() / 1e4;
+        Ok(if w == 0.0 { 0.0 } else { w })
+    }
+
     /// The tool's shape, guessed from its description when not set.
     pub fn shape(&self) -> ToolKind {
         if self.kind != ToolKind::Auto {
@@ -257,6 +281,14 @@ pub struct StockRequest {
     /// that side of it, but the jaw's X comes from the saved Find vise
     /// location instead of a touch; the stock's face is checked against it.
     pub vise: Option<f64>,
+}
+
+/// The comment on a G41/G42 line that makes it wear-only: `G41 D3 (RCNC COMP WEAR)`. The path is already
+/// the tool centre; the comp offsets it by the tool's `diameter_wear / 2` only.
+pub const COMP_WEAR: &str = "RCNC COMP WEAR";
+
+fn is_comp_wear(comment: &str) -> bool {
+    comment.trim().trim_end_matches(')').trim().eq_ignore_ascii_case(COMP_WEAR)
 }
 
 /// The reference named in an `(RCNC Z_REFERENCE <name>)` comment.
@@ -500,6 +532,8 @@ pub struct ModalState {
     pub tool_length_offset: f64,
     /// The tool whose length G43 applies (None with G49 or G43 H0).
     pub tlo_tool: Option<u32>,
+    /// The tool's length wear included in `tool_length_offset` (taken when G43 ran).
+    pub tlo_wear: f64,
     pub return_to_r: bool,
     /// Feed in mm/min (or inverse-time value when `inverse_time`).
     pub feed: f64,
@@ -511,6 +545,9 @@ pub struct ModalState {
     pub next_tool: u32,
     /// 400, 410 or 420 for G40/G41/G42.
     pub cutter_comp: u32,
+    /// The active G41/G42 is wear-only (`(RCNC COMP WEAR)`): the radius it offsets by, mm, from the tool's
+    /// `diameter_wear` (negative: towards the other side). None: off, or a full-radius G41/G42.
+    pub comp_wear: Option<f64>,
     canned: CannedSticky,
 }
 
@@ -539,6 +576,7 @@ impl Default for ModalState {
             coord_system: 0,
             tool_length_offset: 0.0,
             tlo_tool: None,
+            tlo_wear: 0.0,
             return_to_r: false,
             feed: 0.0,
             rpm: 0.0,
@@ -548,6 +586,7 @@ impl Default for ModalState {
             tool: 0,
             next_tool: 0,
             cutter_comp: 400,
+            comp_wear: None,
             canned: CannedSticky::default(),
         }
     }
@@ -765,6 +804,7 @@ impl Interpreter {
         self.comp = None;
         self.comp_change = None;
         self.state.cutter_comp = 400;
+        self.state.comp_wear = None;
         self.pc = 0;
         self.stack.clear();
         self.macro_rest.clear();
@@ -1220,6 +1260,7 @@ impl Interpreter {
                 190 => self.state.plane = Plane::YZ,
                 400 => {
                     self.state.cutter_comp = 400;
+                    self.state.comp_wear = None;
                     self.comp_change = Some(None);
                 }
                 410 | 420 => {
@@ -1227,34 +1268,49 @@ impl Interpreter {
                         return Err("cutter compensation needs the XY plane (G17)".into());
                     }
                     let d = b.get('D').map(|d| d as u32).unwrap_or(self.state.tool);
-                    let diameter = if d == 0 {
-                        0.0
+                    let left = *g == 410;
+                    let (left, radius) = if b.comments.iter().any(|c| is_comp_wear(c)) {
+                        // The path is the tool centre already (rCAD's rcnc post): offset by the wear only. A tool
+                        // not in the table has no wear. Taken now, so a wear edit applies at the next G41/G42.
+                        let r = if d == 0 { 0.0 } else { self.tools.get(&d).map_or(0.0, |t| t.diameter_wear / 2.0) };
+                        self.state.comp_wear = Some(r);
+                        // a cutter smaller than nominal (− wear) goes nearer the wall: the other side
+                        if r < 0.0 { (!left, -r) } else { (left, r) }
                     } else {
-                        self.tools
-                            .get(&d)
-                            .map(|t| t.diameter)
-                            .ok_or_else(|| format!("tool {d} is not in the tool table (needed for G41/G42 D{d})"))?
+                        let diameter = if d == 0 {
+                            0.0
+                        } else {
+                            self.tools
+                                .get(&d)
+                                .map(|t| t.diameter)
+                                .ok_or_else(|| format!("tool {d} is not in the tool table (needed for G41/G42 D{d})"))?
+                        };
+                        self.state.comp_wear = None;
+                        (left, diameter / 2.0)
                     };
                     self.state.cutter_comp = *g;
-                    self.comp_change = Some(Some((*g == 410, diameter / 2.0)));
+                    self.comp_change = Some(Some((left, radius)));
                 }
                 430 => {
                     let h = b.get('H').map(|h| h as u32).unwrap_or(self.state.tool);
                     if h == 0 {
                         // H0: no tool, no offset.
                         self.state.tool_length_offset = 0.0;
+                        self.state.tlo_wear = 0.0;
                         self.state.tlo_tool = None;
                     } else {
                         let tool = self
                             .tools
                             .get(&h)
                             .ok_or_else(|| format!("tool {h} is not in the tool table"))?;
-                        self.state.tool_length_offset = tool.length;
+                        self.state.tool_length_offset = tool.effective_length();
+                        self.state.tlo_wear = tool.length_wear;
                         self.state.tlo_tool = Some(h);
                     }
                 }
                 490 => {
                     self.state.tool_length_offset = 0.0;
+                    self.state.tlo_wear = 0.0;
                     self.state.tlo_tool = None;
                 }
                 540..=590 if g % 10 == 0 => self.state.coord_system = ((g - 540) / 10) as usize,
@@ -1398,6 +1454,7 @@ impl Interpreter {
         self.state.canned = CannedSticky::default();
         self.state.return_to_r = false;
         self.state.cutter_comp = 400;
+        self.state.comp_wear = None;
         self.g92_suspended = None;
         self.rotation = 0.0;
     }
@@ -1491,10 +1548,10 @@ impl Interpreter {
                     entry.length = if l == 1 {
                         z
                     } else {
-                        // L10: length such that the current position reads Z.
+                        // L10: length such that the current position reads Z (with the tool's wear on top).
                         let coord = self.params.coord_offset(self.state.coord_system);
                         let g92 = self.params.get_axes(num::G92);
-                        self.position[2] - coord[2] - g92[2] - z
+                        self.position[2] - coord[2] - g92[2] - z - entry.length_wear
                     };
                 }
                 if let Some(r) = b.get('R') {
@@ -2384,6 +2441,36 @@ mod tests {
         assert!(err.message.contains("reverse"), "{}", err.message);
         assert!(first_error("M4 S500\nG84 X5 R2 Z-5 F100").contains("forward"));
         assert!(first_error("G84 X5 R2 Z-5 F100").contains("forward"));
+    }
+
+    #[test]
+    fn g43_adds_the_length_wear() {
+        let mut i = Interpreter::new("G43 H3\nG0 Z0\nM30");
+        i.tools.insert(3, Tool { length: 25.0, length_wear: -0.02, ..Default::default() });
+        let ops: Vec<Op> = i.run_to_end(100).unwrap().into_iter().flat_map(|s| s.ops).collect();
+        assert!((i.state.tool_length_offset - 24.98).abs() < 1e-12, "{}", i.state.tool_length_offset);
+        assert_eq!(i.state.tlo_wear, -0.02);
+        assert!(matches!(ops[0], Op::Rapid { to } if (to[2] - 24.98).abs() < 1e-12), "{ops:?}");
+    }
+
+    #[test]
+    fn g10_keeps_the_wear() {
+        let mut i = Interpreter::new("G10 L1 P3 Z30\nG53 G0 Z50\nG10 L10 P3 Z10\nM30");
+        i.tools.insert(3, Tool { length: 25.0, length_wear: 0.05, ..Default::default() });
+        i.run_to_end(100).unwrap();
+        // L10: the effective length (length + wear) puts machine Z50 at work Z10
+        assert_eq!(i.tools[&3].length_wear, 0.05);
+        assert!((i.tools[&3].effective_length() - 40.0).abs() < 1e-12, "{:?}", i.tools[&3]);
+    }
+
+    #[test]
+    fn wear_is_clamped() {
+        assert_eq!(Tool::check_wear(0.01), Ok(0.01));
+        assert_eq!(Tool::check_wear(-1.0), Ok(-1.0));
+        assert_eq!(Tool::check_wear(0.000_04), Ok(0.0));
+        assert!(Tool::check_wear(1.0001).is_err());
+        assert!(Tool::check_wear(-2.0).is_err());
+        assert!(Tool::check_wear(f64::NAN).is_err());
     }
 
     #[test]

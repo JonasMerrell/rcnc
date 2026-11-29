@@ -13,6 +13,7 @@ use crate::preview::{self, Camera, Toolpath};
 use crate::sheet::{self, Sheets, SheetView};
 
 pub mod ears;
+mod change;
 mod findstock;
 mod inputs;
 mod ops;
@@ -20,6 +21,7 @@ mod pages;
 mod shims;
 mod toolchange;
 mod vfd;
+mod wear;
 use pages::{SettingsDraft, Tab};
 
 mod palette {
@@ -141,6 +143,8 @@ pub struct App {
     run_from: Option<ops::RunFromDialog>,
     /// Scroll the listing to this line once (an op picked in the op index).
     scroll_to_line: Option<usize>,
+    /// A tool's "Change" button was pressed: this tool, until the operator confirms (or cancels).
+    confirm_tool_change: Option<u32>,
     /// Quit was confirmed: let the window close.
     quitting: bool,
     /// The microphone, if there is one.
@@ -210,6 +214,7 @@ impl App {
             confirm_shims: None,
             run_from: None,
             scroll_to_line: None,
+            confirm_tool_change: None,
             quitting: false,
             ears: ears::Ears::new(),
             vfd: vfd::SpindleVfd::new(),
@@ -508,6 +513,7 @@ impl eframe::App for App {
         self.guard_close(ctx);
         self.shim_check(ctx);
         self.run_from_window(ctx);
+        self.tool_change_confirm(ctx);
         if self.alive.1.elapsed() > std::time::Duration::from_millis(500) {
             egui::TopBottomPanel::top("dead")
                 .frame(egui::Frame::new().fill(RED).inner_margin(Margin::symmetric(14, 8)))
@@ -831,6 +837,7 @@ impl App {
             // During a change the interpreter already has the new tool; show what's in the spindle.
             let tool = s.tool_change.as_ref().map_or(s.tool, |t| t.from);
             pill(ui, &format!("T{tool}"));
+            wear::pill(ui, &s);
             pill(ui, &s.modal);
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
