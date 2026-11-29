@@ -2,7 +2,7 @@
 
 This is for an agent making rCAD CAM and rcnc programs for Jonas's DMC2 mill. The rules marked **(Jonas)** are
 his own and are not up for trade-offs. Everything else comes from parts already run on this machine (the test
-part, the phone stand, the ingot slider). Where a rule here and a job's own RUN.md disagree, the job wins.
+part, the phone stand, the ingot slider, the lock rings). Where a rule here and a job's own RUN.md disagree, the job wins.
 Then say so.
 
 ## Safety and how to work
@@ -17,16 +17,19 @@ Then say so.
   - Close GUI containers when you're done with them.
   - Commit work in progress often.
   - A new rCAD worktree rebuilds OpenCascade (about 33 min) unless `target/OCCT` is reflinked in.
-- **The mill PC builds rcnc from `mill/2026-11-14`**, or from a job branch such as `mill/<job>`. Each job's
-  files go in `jobs/<job>/` with a RUN.md beside them. That PC is only rebuilt when Jonas says so.
+- **The mill PC builds rcnc from `main`** (85aec9d on 2026-11-29; the old `mill/2026-11-14` and `mill/<job>`
+  branches are history). It is only rebuilt when Jonas says so, and rcnc is never launched remotely.
+- **Job files** go in `C:\src\rcnc\jobs\<job>\` on the mill PC, copied there only when Jonas asks, with the
+  SHA-256 of every file checked after the copy. Move a replaced program into a subfolder, don't delete it, and
+  tell Jonas to reload it in rcnc. The job's RUN.md stays with its `cam.py` on netdash (`~/dmc2/<job>/`).
 
 ## The machine
 
 | Item | Value |
 |---|---|
 | Travel | X 343, Y 234, Z 150 mm. +Y moves the bed back. |
-| Feeds | Max feed 3000 mm/min, Z rapid 3000. |
-| Tool changes | Manual, ER16. No tool changer yet (the ATC design is in ~/dmc2). |
+| Feeds | Cutting feed at most 3000 mm/min. Links and rapids are posted at 5000 (X, Y and Z); rcnc's own axis limits are X/Y 8000, Z 6000 mm/min at 2000 mm/s². |
+| Tool changes | Manual, **ER20** (30 mm hex nut, shanks up to 13 mm). No tool changer in use yet: a nut-spinning tool rack is being built (~/dmc2/atc-rapid). |
 | Spindle | 2.2 kW 220 V spindle (2-pole, 400 Hz at 24k) on an H100 VFD that outputs only 110 V. **The VFD's F004 (reference frequency) is 150**: full torque up to 9000 rpm, weaker above (the 110 V ceiling). **9k is the strong speed** (2026-11-18): see the table below. At 24k it carries only about 450 W. Max 24 000 rpm. |
 | Coolant | Flood, low pressure. Throws chips poorly out of deep pockets, and thin light chips worst of all **(Jonas)**. |
 | Controller | rcnc (the rCAD post is `rcnc`). Mach3 macros don't apply. |
@@ -35,12 +38,12 @@ Then say so.
 The rCAD machine block is the `M` dict in a job's `cam.py`:
 
 ```json
-{"name": "DMC2", "model": "DMC2", "travel": [343, 234, 150], "max_feed": 3000, "rapid_z": 3000,
+{"name": "DMC2", "model": "DMC2", "travel": [343, 234, 150], "max_feed": 3000, "link_feed": 5000, "rapid_z": 5000,
  "tool_changer": false, "spin_up": 4, "spindle_power": 2600, "spindle_efficiency": 0.43, "spindle_rated_rpm": 9000,
  "spindle_above_rated": 0.76, "spindle_never_exceed": 0.85, "spindle_caution": 0.76}
 ```
 
-Use `"post": "rcnc"` and `"probe": {"z_reference": "Vise"}` with `create_cam`, and `"stay_down": true` (rCAD
+Use `"post": "rcnc"`, `"rapid_rate": 5000` and `"probe": {"z_reference": "Vise"}` with `create_cam`, and `"stay_down": true` (rCAD
 `tighten_links`) on the setup before posting. With rCAD PR #152/#154 the power the spindle has falls above 9000
 rpm as (9000 / rpm)^0.76: never-exceed **950 W at 9k, about 765 at 12k, 450 at 24k**; caution **850 / 684 / 403 W**
 (`loads[].power_rating`).
@@ -78,8 +81,10 @@ transducer on the spindle head.
 The planning rules that follow:
 - **Stepover:** about **1 mm or less (≤ 15% of D)** when roughing with the 1/4". Removal comes from depth and
   feed, not width **(Jonas)**.
-- **Metal removal rate:** aim at **14–15 cm³/min** (about 3% sag). **Never plan over 18**, nor over **550 W**
-  by rCAD; the bulk of a cut sits at 450–500 W.
+- **Metal removal rate (24k only, superseded for roughing):** the old limits were 14–15 cm³/min, never over 18,
+  never over 550 W by rCAD. They belong to the 24k table above. Roughing now runs at 9k from the power budget
+  (650 W target, 850 W caution: see Travel between cuts); the 24k numbers still bound anything cut at 24k
+  (≤ 400 W).
 - **Beyond a proven cut:** any cut past one that has already run fine needs rcnc's **bog guard** armed. Put
   `(RCNC REQUIRE_GUARD)` in the program: it holds the feed when the heard speed sags, and Cycle Start refuses
   without it.
@@ -118,17 +123,21 @@ The tool library was rebuilt from scratch on 2026-11-21: project files `tools/dm
   job the chamfer mill had to be added first to get id 1.
 - **Stick-out:** put it on every tool. The program header writes it, rcnc's tool change window shows it,
   and the deflection and chatter models depend on it. Use the shortest stick-out that clears the part and
-  the jaws, and check the ER16 nut against the highest feature when the tool is at its lowest.
+  the jaws, and check the ER20 nut (34 mm across, 19 tall) against the highest feature when the tool is at its lowest.
 - **Alarms:** 24 000 rpm in aluminium flagged chatter on the slider, so 22 500 was used. Follow the
   simulation's `best_rpm` advice. Treat the "479 m/min, burnt tool" warning as known for these tools.
 
 ## Workholding **(Jonas)**
 
 - **Vise:**
-  - Clamped on the fixture plate, **fixed jaw on the LEFT (−X)**.
+  - A two-station vise clamped on the fixture plate: the **centre block is the fixed jaw of both stations**.
+    Right station: fixed jaw on the part's −X side. Left station: fixed jaw on its +X side. It closes along X.
   - The parts sit on the vise's **built-in parallels**, and Z0 is the part's bottom on them. That is rcnc's
     "Vise" Z reference, 40.610 below the tool setter's top.
-  - The jaws grip the bottom **4.7 mm**. Beside the jaws, keep the tool at least **Z5.0** (0.3 mm over them).
+  - The right station's jaws grip the bottom **4.7 mm**; the left station's were cut on 2026-11-26 and grip
+    only **3.33 mm** at the faces. Beside the jaws, keep the tool at least 0.3 mm over them (**Z5.0** right).
+  - The moving jaws sit about 1.9 mm off along Y from the fixed ones, so a moving bar's end can be within
+    0.2 mm of a pass run along a 100 mm block's end: keep such passes above the bars or between them in X.
   - Jaw length is 95.5 mm.
 - **Never put new holes in the vise.**
 - **Fixture plate:** M8 holes in two 25 mm grids, the second grid offset by half a pitch (12.5 mm in X and Y)
@@ -139,6 +148,12 @@ The tool library was rebuilt from scratch on 2026-11-21: project files `tools/dm
   a 1 mm shim, with Z taken from the probed top. Make it shorter than the jaws so trimming the ends misses it.
   Taking Z from a probed top only works for a face that is already machined or that op 1 faces off; a raw
   face breaks the Z rule below. Otherwise add the shim's thickness to the Vise reference.
+- **Shims in the program:** a program whose work stands on shims carries one `(RCNC REQUIRE_SHIM: <station>: <which shims>)`
+  line per station that uses them. Cycle Start from Idle then asks "Shims in?" and starts only on "Shims are in"
+  **(Jonas, 2026-11-26)**. Without the shims the work sits lower and every cut goes that much deeper: the Eclipse
+  car's op 1 ran without its 1.67 mm shims and cut 1.37 mm off both left-station jaws (the left station now grips
+  only 3.33 above its ledges at the faces). rCAD's posts list the shims as `fixture … shim …` header lines;
+  `mark_shim.py` (jobs/ingot-slider) turns them into the REQUIRE_SHIM lines for the stations the program runs.
 - **Fixtures in rCAD:** put the jaws in `create_cam` as `fixtures` boxes so the simulation checks them.
   Give the vise its `on_table` position.
 - **Two-op parts: the whole outside profile in op 1 (Jonas, 2026-11-18).** The stick-out gauge's walls were
@@ -154,6 +169,34 @@ The tool library was rebuilt from scratch on 2026-11-21: project files `tools/dm
     fine, deeper walls need a longer tool or a stepped finish (and then the seam is in op 1, on one setup).
   - Op 2 grips the finished walls: soft jaws or protected jaws, and the walls are its X/Y reference
     (probe them or bores op 1 made) — don't re-cut them.
+- **Remove as much material as possible in op 1, so op 2 has as little work as possible (Jonas, 2026-11-29).**
+  Op 1 has the strong hold (the vise on solid stock); op 2 holds a finished, often thin part, in soft jaws or
+  on little grip, and must cut light.
+  - In op 1, rough everything the holding allows: down to the jaw clearance (Z5.0) outside the part, through
+    pockets and holes, the lanes between parts, and the stock's ends. Leave the carrier only as thick as it has
+    to be to hold the part and carry op 2's reference features.
+  - Don't raise op 1's roughing floor to solve some other problem without counting what it hands to op 2: the
+    rings' carrier slab went from 6.1 to 8 mm to lift an end-trim pass over the jaw bars, which gave op 2 a
+    third more to remove, in printed jaws.
+  - Report what op 2 is left with (volume and time) in the review.
+- **Soft jaws (3D printed or cut): lessons from the lock rings (Jonas, 2026-11-29).**
+  - **The pocket must be open along the vise's closing direction.** Sweep the part's outline towards the gap
+    between the jaws, so each jaw slides on and off the part and bears only on faces that look at it. The
+    first ring jaws copied the whole lobed outline: 0.49 mm of undercut a side, the rings only dropped in from
+    above, the jaws stopped on the lobes without clamping, and the block pulled out in op 2.
+  - **Check it before printing:** slide the jaw off the part along X in shapely; any overlap means it traps.
+    Also close it 0.1 past touching and look at how much of the outline bears.
+  - **The vise closes along X**, and rCAD's automatic `cam_soft_jaws` assume Y: draw the jaws yourself.
+  - **Ask which station they fit.** The ring jaws only go in the left station.
+  - **Power limit in 3D printed ABS soft jaws (Jonas, 2026-11-29): target 150 W, cap 200 W, stepdown at most
+    1.5 mm** for everything cut while only the printed jaws hold the part (`power_target=150, power_cap=200`
+    on the roughing; finishing and facing passes stay under the same cap). This replaces the usual 650 W
+    target / 850 W caution there. The rings' block pulled out at 300 W / 2.4 mm, though in jaws that could
+    not clamp; 150 W is the starting number and is not yet proven by a finished part, so update it after the
+    first clean run. Leave op 2 as little as op 1's holding allows.
+  - A part in printed jaws can sit turned: see the two reference features under Locating each setup.
+- **Before changing an earlier op, ask whether parts have already been cut with it.** Once they have, that
+  op is frozen and only the later ops may change (the rings' op 1 was re-posted after every block had run).
 
 ## Locating each setup
 
@@ -161,7 +204,12 @@ The tool library was rebuilt from scratch on 2026-11-21: project files `tools/dm
   `(RCNC FIND_STOCK SIZE=x,y,z AT=x,y,z TOL=… DEPTH=… KEEPZ=1)`.
   - Find stock touches the top and both sides at DEPTH below the top. DEPTH must be within what the stylus
     can reach: 10 mm, not 20.
-  - `JAWX=-1 JAWZ=` takes X from the fixed jaw, but only when the stock is shorter than the jaws.
+  - **Prefer `VISE=-1` (right station) or `VISE=1` (left)**: rcnc moves over the stock by itself from the
+    saved vise location (Find vise location on the Probe page) and takes X from the fixed jaw the stock lies
+    against. `JAWAT=x` names the work X of that jaw when it isn't the stock's own face. With `VISE=`, X is
+    always set from the jaw, so use it only where the part really is located by the jaw.
+  - `JAWX=-1 JAWZ=` (touching the jaw beside the stock) is the older way and only works when the stock is
+    shorter than the jaws.
 - **Op 2 starts with Find stock, then the precise feature probe (Jonas, 2026-11-18).** After the flip the
   op 1 work offset no longer fits (the gauge sat 4.5 mm over in X and 5.8 mm in Y), and Find bores alone came
   down on the top beside the bore. So: `FIND_STOCK ... KEEPZ=1` for a coarse X/Y, then `FIND_BORES` (or the
@@ -171,22 +219,41 @@ The tool library was rebuilt from scratch on 2026-11-21: project files `tools/dm
     the gauge's bar measured 119.04 long there against 120.45 in the job (one sawn end was 1.25 mm out over the
     height) and Find stock refused twice. rCAD (PR 156) now takes the size from op 1's simulated stock; sawn
     ends still are not square, so ask Jonas for a measurement at that height or give TOL 1.5.
-  - **Rotation:** Find bores reports the part's turn but rcnc so far only shifts X/Y. The gauge sat -0.094 deg
+  - **Rotation:** Find bores reports the part's turn. The gauge sat -0.094 deg
     (about 0.16 mm per 100 mm, probably the vise's squareness to Y), which put about 0.07 mm of step at the
     ends of the walls. rcnc PR 18 (work-rotation) compensates it: after Find bores the program's X/Y turn
     with the part about the work origin for the rest of that program (`ROTATE=1`, the default when `ROT=` is
     given; `ROTATE=0` only checks). `ROT=` stays the most allowed. It shows as "Rotated x°" beside G54, is
     logged as "rotation applied", goes in the cut log, and clears at M30, Stop, a new program or new probing.
-    G53 moves are never turned; G92 / G10 L20 X/Y are refused while turned. Until PR 18 is built on the mill
-    PC, expect that error on anything op 2 cuts that must meet op 1.
-  - The probe reads bores about 0.05 mm large (8.045 / 8.055 for 8.000): uncalibrated trigger travel, not the
-    bore. Don't use probed diameters as measurements yet.
+    G53 moves are never turned; G92 / G10 L20 X/Y are refused while turned. This is in the mill PC's build
+    (checked 2026-11-29).
+  - The probe's sizes are not measurements yet: it read bores about 0.05 mm large (8.045 / 8.055 for 8.000)
+    and a 50.3 mm block 50.03 to 50.10 wide (2026-11-28). rcnc now has a Calibrate probe wizard on the Probe
+    page (ball size in X and Y, and a Z offset against a trusted Z reference); until Jonas has run and saved
+    it, expect those errors. Centres are not affected. Taking Z from a probed face needs the Z offset saved.
 - **Op 2: locate from a feature op 1 cut, before roughing.**
   - **(Jonas)** Prefer a small **notch op 1 cuts into the carrier** (stock op 2 removes) over bores or other
     features in the finished part.
   - Probe it before any roughing, so nothing has to be re-located later.
   - Use `(RCNC FIND_BORES A= B= D= TOP= DEPTH= TOL= ROT=)` for two bores, and `(RCNC PROBE_Z …)` for a Z
     face. There is no slot/notch probe yet; ask for one in rcnc when a job needs it.
+- **Always give op 2 two reference features that op 1 cut (Jonas, 2026-11-29).** Every two-op job gets them,
+  planned in op 1 from the start, not added when op 2 turns out to need them:
+  - **What:** two drilled or bored holes through the carrier, or notches cut into the carrier's side. They
+    must be reachable by the probe after the flip, and cut by op 1 in the same setup as the part, so they
+    carry op 1's X/Y exactly.
+  - **Two, far apart:** one feature gives X/Y only. Two give the part's rotation as well, and in 3D printed
+    soft jaws the part is likely to sit turned. Put them as far apart as the part allows and use them with
+    `FIND_BORES ... ROT=` so the program turns with the part.
+  - **Plan the tool for it:** a through hole needs the stick-out to clear the part's top (the lock rings'
+    through bores were dropped because the collet nut met the ring tops at T24's 24 mm stick-out; the answer
+    was to plan a longer stick-out or a notch in the carrier's side, not to do without).
+  - **Don't fall back on these**, all tried on the lock rings (2026-11-28/29):
+    - Raw stock faces or sawn ends: not square, and not where op 1 put the part.
+    - A band op 1 trims on the block's ends below the roughing floor: after the flip a lip of raw stock sits
+      above the band and the probe meets the lip first (it read 100.42 where the band was 99.7).
+    - X from the saved vise location plus the printed jaw's dimensions (`VISE= JAWAT=`): it was 0.44 mm off
+      the probed block centre. Fine as the place to start probing from, not as the work offset.
 - **If you must re-locate after roughing** (e.g. Find stock on raw stock, then Find bores later), the
   radial allowance left must be bigger than the possible shift. On the phone stand the re-locate moved
   0.38 mm against 0.3 mm left, so one side didn't clean up. Leave **≥ 0.6 mm** radial stock for the
@@ -248,6 +315,14 @@ The tool library was rebuilt from scratch on 2026-11-21: project files `tools/dm
     and the tip offset cut into that face all along the edge: op 1 of the stick-out gauge (2026-11-18) gouged
     its thumb dish round the rim this way. Break those edges with the ball. rCAD's chamfer op now leaves such
     an edge out with a warning ("left out the edge near …"); read the warnings.
+  - **Chamfer mill bites: at most 0.3 mm per pass, measured square to the chamfer face, and the last pass at
+    size takes 0.1 mm** **(Jonas, 2026-11-26)**. Count any stock left on the faces beside the edge (a band or
+    wall left 0.3 for the chamfer to take): the first pass's bite is (its width + that stock) / √2. A bigger
+    chamfer is cut as several chamfer/deburr ops of growing width, each with the same tip offset under its own
+    lower edge, e.g. 1.7 with 0.3 beside it = 0.07, 0.44, 0.82, 1.19, 1.56, 1.7 (`chamfer_passes()` in the
+    slider job's `cam.py`). The 0.3 edge breaks (0.21 deep) stay one pass. rCAD's chamfer and deburr ops cut
+    one pass at the width given, so split them in the job script. Why: the Eclipse thick-rail base's 1.7 rail
+    chamfer, posted as one pass that also took the 0.3 band stock (about 1.4 mm deep), came out poorly.
 - **No ramp entries on finish contours (Jonas, 2026-11-18).** Enter in space that's already cleared (straight
   down there, then the arc lead-in at full depth) or from outside the stock; ramp or helix only where the
   entry really has to go into material, and then rather start off the part's or the stock's edge. Same for
@@ -312,7 +387,7 @@ The tool library was rebuilt from scratch on 2026-11-21: project files `tools/dm
   Two-way (every other pass conventional) is allowed ONLY for roughing an open slab with straight passes (e.g.
   taking the top off the bar), where the plan shows it saves time over one-way passes with stay-down returns,
   and with stock left for a climb finish. Report the time of both and which was picked.
-- **Rough from the power budget (rCAD `power_target`, branch power-target).** Give adaptive roughing a target
+- **Rough from the power budget (rCAD `power_target`, in master).** Give adaptive roughing a target
   (default 650 W at 9k, caution 850 W; 12k: 565 W, caution 684 W) and a cap (`power_cap`, the caution): rCAD
   picks the stepover so the steady cut takes the target at the feed, and lowers the feed only where the
   engagement rises (corners, entries), instead of narrowing the whole op. Use F3000 (the machine's max) and
@@ -382,10 +457,12 @@ The tool library was rebuilt from scratch on 2026-11-21: project files `tools/dm
   - Set each setup's `on_table` z so that its stock box bottom (which for op 2 includes op 1's facing) is where it
     sits on the vise.
   - Example: `jobs/ingot-slider/cam.py`.
-- Run it with `~/src/cad-rust-app/target/release/rcad run cam.json > out 2> err`. Every tool call prints a
+- Run it with `~/t3/rcad/cad-rust-app/target/release/rcad run cam.json > out 2> err` (the current master
+  build; `~/src/cad-rust-app` is an older checkout). Every tool call prints a
   JSON line; summarise them with a small script (see `jobs/phone-stand/adaptive-handoff/variants/rep.py`).
 - Try settings as variants of the same JSON, one simulation at a time. Keep the ones that win and say why.
 - Examples:
   - `jobs/phone-stand/` (with `adaptive-handoff/` for the scripts);
-  - `jobs/ingot-slider/` on `mill/ingot-slider` (~/dmc2/slider);
+  - the ingot slider, `~/dmc2/slider` (rcnc branch `mill/ingot-slider-vise`);
+  - the lock rings, `~/dmc2/atc-rapid/ringcam` (soft jaws, `VISE=`, a `params.py` shared by the scripts);
   - `jobs/dmc2-testpart/`.
