@@ -165,6 +165,8 @@ impl App {
                 });
             });
             ui.add_space(12.0);
+            self.wear_section(ui);
+            ui.add_space(12.0);
             section_title(ui, "Z zero");
             if let Some(job) = z_reference_buttons(ui, &s) {
                 self.machine.send(Command::Probe(job));
@@ -403,7 +405,11 @@ impl App {
             });
         }
         ui.label(
-            RichText::new(format!("Tool length offset {:.3} mm (T{})", s.tool_length_offset, s.tool))
+            RichText::new(if s.tlo_wear != 0.0 {
+                format!("Tool length offset {:.3} mm (T{}, wear {:+.3} included)", s.tool_length_offset, s.tool, s.tlo_wear)
+            } else {
+                format!("Tool length offset {:.3} mm (T{})", s.tool_length_offset, s.tool)
+            })
                 .size(12.0)
                 .color(MUTED),
         );

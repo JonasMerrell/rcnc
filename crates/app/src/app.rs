@@ -19,6 +19,7 @@ mod pages;
 mod shims;
 mod toolchange;
 mod vfd;
+mod wear;
 use pages::{SettingsDraft, Tab};
 
 mod palette {
@@ -813,6 +814,7 @@ impl App {
             // During a change the interpreter already has the new tool; show what's in the spindle.
             let tool = s.tool_change.as_ref().map_or(s.tool, |t| t.from);
             pill(ui, &format!("T{tool}"));
+            wear::pill(ui, &s);
             pill(ui, &s.modal);
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
