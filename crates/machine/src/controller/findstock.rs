@@ -355,10 +355,18 @@ impl Controller {
             let top = hits[0] + c.probe_z_offset();
             let depth = req.depth.unwrap_or(fs.depth);
             let mut more = vec![probing::guarded_to(&s, 2, top + fs.z_clearance)];
-            more.extend(sides(&s, 0, start[0], req.size[0], top, depth));
+            match req.x_face {
+                Some(side) => more.extend(one_side(&s, 0, start[0], req.size[0], top, depth, side)),
+                None => more.extend(sides(&s, 0, start[0], req.size[0], top, depth)),
+            }
             let s2 = s.clone();
             more.push(Step::Then(Box::new(move |_, hits| {
-                let xc = (hits[1] + hits[2]) / 2.0;
+                // the Y sides are touched in the middle of X: between the two faces, or half the
+                // job's X size in from the one face touched
+                let xc = match req.x_face {
+                    Some(side) => hits[1] - side * req.size[0] / 2.0,
+                    None => (hits[1] + hits[2]) / 2.0,
+                };
                 let mut more = vec![probing::guarded_to(&s2, 0, xc)];
                 more.extend(sides(&s2, 1, start[1], req.size[1], top, depth));
                 more.push(Step::Then(Box::new(move |c, hits| c.find_stock_done(hits, top))));
@@ -375,22 +383,34 @@ impl Controller {
         let Some(f) = &self.find_stock else { return Ok(vec![]) };
         let (req, tolerance) = (f.request.clone(), f.tolerance);
         let s = self.config.probing.clone();
-        // hits: top, X from below, X from above, Y from below, Y from above.
-        let centre = [(hits[1] + hits[2]) / 2.0 + self.ball_offset(0), (hits[3] + hits[4]) / 2.0 + self.ball_offset(1)];
-        let size = [hits[2] - hits[1] - 2.0 * s.ball_radius(0), hits[4] - hits[3] - 2.0 * s.ball_radius(1)];
+        // hits: top, X from below, X from above, Y from below, Y from above. With XFACE= only one
+        // X face is touched: the middle is half the job's X size in from it, and the X size is the job's.
+        let (centre, size) = match req.x_face {
+            Some(side) => {
+                let face = hits[1] - side * s.ball_radius(0) + self.ball_offset(0);
+                ([face - side * req.size[0] / 2.0, (hits[2] + hits[3]) / 2.0 + self.ball_offset(1)], [req.size[0], hits[3] - hits[2] - 2.0 * s.ball_radius(1)])
+            }
+            None => (
+                [(hits[1] + hits[2]) / 2.0 + self.ball_offset(0), (hits[3] + hits[4]) / 2.0 + self.ball_offset(1)],
+                [hits[2] - hits[1] - 2.0 * s.ball_radius(0), hits[4] - hits[3] - 2.0 * s.ball_radius(1)],
+            ),
+        };
         let found = StockFound { centre, top, size };
         let over = [0, 1].map(|i| (size[i] - req.size[i]).abs());
         let mut steps = vec![probing::guarded_to(&s, 0, centre[0]), probing::guarded_to(&s, 1, centre[1])];
         if let Some(f) = &mut self.find_stock {
             f.found = Some(found);
         }
-        let summary = format!(
-            "X {} × Y {} (job: {} × {})",
-            fmt(size[0]),
-            fmt(size[1]),
-            fmt(req.size[0]),
-            fmt(req.size[1])
-        );
+        let summary = match req.x_face {
+            Some(side) => format!(
+                "Y {} (job: {}), X from its {} face alone, taken as the job's {} wide",
+                fmt(size[1]),
+                fmt(req.size[1]),
+                if side < 0.0 { "-X" } else { "+X" },
+                fmt(req.size[0])
+            ),
+            None => format!("X {} × Y {} (job: {} × {})", fmt(size[0]), fmt(size[1]), fmt(req.size[0]), fmt(req.size[1])),
+        };
         if over.iter().any(|d| *d > tolerance + 1e-9) {
             let problem = format!(
                 "The stock measures {summary}, more than {} mm off. Nothing was set. Check the stock in the vise \
@@ -819,6 +839,17 @@ fn locate_steps() -> Vec<Step> {
         Step::Operator,
         Step::Then(Box::new(|c, _| c.find_stock_probe())),
     ]
+}
+
+/// Touch one side of the stock along `axis` (`side` -1: its low face, 1: its high face), from
+/// outside it, `depth` below the top; records that touch.
+pub(super) fn one_side(s: &probing::ProbeSettings, axis: usize, middle: f64, size: f64, top: f64, depth: f64, side: f64) -> Vec<Step> {
+    let fs = &s.find_stock;
+    let out = size / 2.0 + fs.clearance + s.stylus_diameter / 2.0;
+    let mut steps = vec![probing::guarded_to(s, axis, middle + side * out), probing::guarded_to(s, 2, top - depth)];
+    steps.extend(probing::touch(s, axis, side < 0.0, 2.0 * fs.clearance + 1.0));
+    steps.push(probing::guarded_to(s, 2, top + fs.z_clearance));
+    steps
 }
 
 /// Touch both sides of the stock along `axis`, from outside each, `depth`

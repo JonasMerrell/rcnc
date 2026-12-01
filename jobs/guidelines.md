@@ -151,6 +151,8 @@ The planning rules that follow:
   - Find stock touches the top and both sides at DEPTH below the top. DEPTH must be within what the stylus
     can reach: 10 mm, not 20.
   - `JAWX=-1 JAWZ=` takes X from the fixed jaw, but only when the stock is shorter than the jaws.
+  - `XFACE=-1` (or `1`) takes X from that one face of the stock and the job's X size; the other X face is not touched
+    and the X size is not checked. For a plate with one end at the edge of the table or of the travel.
   - `VISE=-1` (fixed jaw on the stock's -X side, right station) or `VISE=1` (left station) takes X from the
     vise location saved by Find vise location (Probe page) instead of touching the jaw, works for stock of any
     length, and refuses (sets nothing) if the stock's face reads more than TOL off that jaw. The operator only taps

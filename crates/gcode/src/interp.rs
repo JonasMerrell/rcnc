@@ -281,6 +281,11 @@ pub struct StockRequest {
     /// that side of it, but the jaw's X comes from the saved Find vise
     /// location instead of a touch; the stock's face is checked against it.
     pub vise: Option<f64>,
+    /// `XFACE=-1` (or 1): X comes from the stock's own face on that side alone, which is X
+    /// `AT + side * SIZE/2`; the other X face is not touched and the X size is not checked (a
+    /// plate bolted down with one end at the edge of the table or of the travel). Y is found
+    /// from both faces as usual.
+    pub x_face: Option<f64>,
 }
 
 /// The comment on a G41/G42 line that makes it wear-only: `G41 D3 (RCNC COMP WEAR)`. The path is already
@@ -452,7 +457,7 @@ impl StockRequest {
         if rest.len() < Self::KEYWORD.len() || !rest[..Self::KEYWORD.len()].eq_ignore_ascii_case(Self::KEYWORD) {
             return None;
         }
-        let mut r = StockRequest { size: [0.0; 3], top_centre: [0.0; 3], tolerance: None, depth: None, keep_z: false, jaw: None, jaw_at: None, vise: None };
+        let mut r = StockRequest { size: [0.0; 3], top_centre: [0.0; 3], tolerance: None, depth: None, keep_z: false, jaw: None, jaw_at: None, vise: None, x_face: None };
         let (mut jaw_side, mut jaw_z) = (None, None);
         let mut sized = false;
         let nums = |v: &str| -> Result<Vec<f64>, String> {
@@ -479,6 +484,13 @@ impl StockRequest {
                 "JAWZ" => nums(v).map(|n| jaw_z = n.first().copied()),
                 "JAWAT" => nums(v).map(|n| r.jaw_at = n.first().copied()),
                 "VISE" => nums(v).map(|n| r.vise = n.first().map(|v| v.signum()).filter(|v| *v != 0.0)),
+                "XFACE" => nums(v).and_then(|n| match n.first().copied() {
+                    Some(v) if v != 0.0 => {
+                        r.x_face = Some(v.signum());
+                        Ok(())
+                    }
+                    _ => Err("FIND_STOCK: XFACE=-1 (the stock's -X face) or XFACE=1 (its +X face)".to_string()),
+                }),
                 _ => Err(format!("FIND_STOCK: unknown setting {k}")),
             };
             if let Err(e) = res {
@@ -495,6 +507,9 @@ impl StockRequest {
         };
         if r.vise.is_some() && r.jaw.is_some() {
             return Some(Err("FIND_STOCK: VISE= (the saved vise location) or JAWX= with JAWZ= (touch the jaw), not both".into()));
+        }
+        if r.x_face.is_some() && (r.vise.is_some() || r.jaw.is_some()) {
+            return Some(Err("FIND_STOCK: XFACE= (X from one face of the stock) doesn't go with VISE= or JAWX= (X from the fixed jaw)".into()));
         }
         if r.jaw_at.is_some() && r.jaw.is_none() && r.vise.is_none() {
             return Some(Err("FIND_STOCK: JAWAT= goes with VISE=, or JAWX= and JAWZ=".into()));
@@ -2584,7 +2599,7 @@ M30");
         let (_, ops) = run("(RCNC FIND_STOCK SIZE=39,20,77 AT=0,0,-1.5 TOL=0.8)\nM30");
         assert_eq!(
             ops[0],
-            Op::FindStock(StockRequest { size: [39.0, 20.0, 77.0], top_centre: [0.0, 0.0, -1.5], tolerance: Some(0.8), depth: None, keep_z: false, jaw: None, jaw_at: None, vise: None })
+            Op::FindStock(StockRequest { size: [39.0, 20.0, 77.0], top_centre: [0.0, 0.0, -1.5], tolerance: Some(0.8), depth: None, keep_z: false, jaw: None, jaw_at: None, vise: None, x_face: None })
         );
         assert!(StockRequest::parse("rcnc find_stock size=1,2,3 depth=2").unwrap().is_ok());
         let r = StockRequest::parse("RCNC FIND_STOCK SIZE=25.4,98,12.2 AT=0,0,12.2 JAWX=-1 JAWZ=2.5 JAWAT=-12.5").unwrap().unwrap();
@@ -2593,7 +2608,11 @@ M30");
         let v = StockRequest::parse("RCNC FIND_STOCK SIZE=32,77,20 AT=0,0,20 KEEPZ=1 VISE=-1 JAWAT=-12").unwrap().unwrap();
         assert_eq!((v.vise, v.jaw, v.jaw_at), (Some(-1.0), None, Some(-12.0)));
         assert!(StockRequest::parse("RCNC FIND_STOCK SIZE=1,2,3 VISE=1 JAWX=1 JAWZ=2").unwrap().is_err());
-        assert!(StockRequest::parse("RCNC FIND_STOCK AT=0,0,0").unwrap().is_err());
+        let x = StockRequest::parse("RCNC FIND_STOCK SIZE=304.8,203.2,6 AT=0,0,6 KEEPZ=1 XFACE=-1").unwrap().unwrap();
+        assert_eq!((x.x_face, x.jaw, x.vise), (Some(-1.0), None, None));
+        assert!(StockRequest::parse("RCNC FIND_STOCK SIZE=1,2,3 XFACE=0").unwrap().is_err());
+        assert!(StockRequest::parse("RCNC FIND_STOCK SIZE=1,2,3 XFACE=1 VISE=1").unwrap().is_err());
+        assert!(StockRequest::parse("RCNC FIND_STOCK SIZE=1,2,3 XFACE=-1 JAWX=-1 JAWZ=2").unwrap().is_err());
         assert!(StockRequest::parse("RCNC FIND_STOCK SIZE=1,2").unwrap().is_err());
         assert!(StockRequest::parse("just a comment").is_none());
         let mut i = Interpreter::new("(RCNC FIND_STOCK SIZE=a,b,c)");
