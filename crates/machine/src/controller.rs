@@ -4529,6 +4529,24 @@ mod tests {
         assert!(close(s.machine[0], 120.0) && close(s.machine[1], 135.0) && close(s.machine[2], 102.0), "{:?}", s.machine);
     }
 
+    /// XFACE=-1: only the stock's -X face is touched, and X is set from it with the job's X size.
+    /// The block is 60 wide; the job says 64, so the middle is taken 32 in from the face, and the
+    /// size check passes on Y alone.
+    #[test]
+    fn find_stock_from_one_x_face() {
+        let (mut c, clock) = find_stock_setup("T99 M6\n(RCNC FIND_STOCK SIZE=64,60,70 AT=0,0,0 TOL=0.5 XFACE=-1)\nG0 Z20\nM30");
+        locate(&mut c, &clock, 0.0, -3.0);
+        c.handle(Command::FindStockContinue);
+        run_until(&mut c, &clock, 300.0, "the end of Find stock", |s| s.find_stock.is_none());
+        let s = c.snapshot();
+        assert!(s.log.iter().any(|l| l.starts_with("Stock found: Y 60.000 (job: 60.000), X from its -X face alone, taken as the job's 64.000 wide")), "{:?}", s.log);
+        // the -X face is at machine X100: work X-32 there, so work X0 is machine X132
+        assert!(close(s.machine[0], 132.0) && close(s.machine[1], 130.0), "ends over the job's centre: {:?}", s.machine);
+        assert!(close(s.work[0], 0.0) && close(s.work[1], 0.0), "{:?}", s.work);
+        // the +X face (machine X160) was never approached
+        assert!(s.log.iter().all(|l| !l.contains("more than")), "{:?}", s.log);
+    }
+
     /// Find stock in a program that touches nothing (the probe jogged off the stock) holds the
     /// program instead of an alarm; Probe again starts the wizard over.
     #[test]

@@ -524,6 +524,7 @@ impl App {
                     jaw: None,
                     jaw_at: None,
                     vise: self.fs_vise.filter(|_| p.vise.location.is_some()),
+                    x_face: None,
                 }));
             }
             if p.vise.location.is_some() {
