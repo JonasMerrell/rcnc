@@ -4693,6 +4693,8 @@ mod tests {
     /// Run a CAM job file on the homed simulator from start to M30, answering the tool changes and
     /// the Find stock wizard as the operator would: `RCNC_JOB=path RCNC_STOCK=x,y,h cargo test --release
     /// -p cnc-machine runs_a_job_file -- --ignored --nocapture`.
+    /// A plate bolted to the bed: add `RCNC_ON_TABLE=10`; a side that relies on the work zero of the one
+    /// before: `RCNC_G54=0,0`.
     #[test]
     #[ignore]
     fn runs_a_job_file() {
@@ -4700,9 +4702,24 @@ mod tests {
         let stock: Vec<f64> = std::env::var("RCNC_STOCK").unwrap_or("39,77,20".into()).split(',').map(|v| v.parse().unwrap()).collect();
         let text = std::fs::read_to_string(&path).unwrap();
         let clock = Arc::new(ManualClock::default());
-        let config = crate::sim::dmc2_sim_config();
+        let mut config = crate::sim::dmc2_sim_config();
         let mut sim = Simulator::new(clock.clone());
-        sim.add_stock(&config, stock[0], stock[1], stock[2]);
+        // RCNC_ON_TABLE=mm: the stock is a plate bolted to the bed, which is that far below the setter's top
+        // (jobs with `(RCNC Z_REFERENCE Table)`). The setter is then a pad in the front left corner, clear of
+        // the plate, and the Table reference is that height. At most 14: the bed has to stay inside Z travel.
+        if let Some(below) = std::env::var("RCNC_ON_TABLE").ok().and_then(|v| v.parse::<f64>().ok()) {
+            let setter = [8.0, 8.0];
+            config.probing.setter.x = crate::sim::homed_position(&config, &sim.world, 0, setter[0]);
+            config.probing.setter.y = crate::sim::homed_position(&config, &sim.world, 1, setter[1]);
+            for r in &mut config.probing.setter.references {
+                if r.name == "Table" {
+                    r.setter_top = below;
+                }
+            }
+            sim.add_stock_on_table(&config, stock[0], stock[1], stock[2], below, setter, 12.0);
+        } else {
+            sim.add_stock(&config, stock[0], stock[1], stock[2]);
+        }
         // RCNC_BORES="x,y;x,y": Ø8 bores through the block, from its middle
         if let Ok(b) = std::env::var("RCNC_BORES") {
             let (bx, by, _) = sim.world.block.unwrap();
@@ -4740,12 +4757,20 @@ mod tests {
         if let Some(l) = std::env::var("RCNC_AIR_CUT").ok().filter(|l| !l.is_empty()) {
             c.handle(Command::SetAirCut(Some(l.parse().unwrap())));
         }
+        // RCNC_G54="x,y": the work zero an earlier program left (a second side that only corrects it with
+        // Find bores), mm from the stock's middle
+        if let Ok(g) = std::env::var("RCNC_G54") {
+            let v: Vec<f64> = g.split(',').map(|n| n.trim().parse().unwrap()).collect();
+            c.handle(Command::Mdi(format!("G10 L2 P1 X{:.4} Y{:.4}", middle(0) + v[0], middle(1) + v[1])));
+            run_until_idle(&mut c, &clock, 30.0);
+        }
         c.handle(Command::Load { name: path.clone(), text });
         c.handle(Command::CycleStart);
         let mut t = 0.0;
         let limit: f64 = std::env::var("RCNC_MAX_S").ok().and_then(|v| v.parse().ok()).unwrap_or(4000.0);
         let mut changes = vec![];
         let mut lowest_cut = f64::INFINITY;
+        let mut lowest_work = f64::INFINITY;
         loop {
             clock.advance(0.005);
             c.update();
@@ -4756,6 +4781,7 @@ mod tests {
             }
             if s.mode == Mode::Running && s.spindle != Spindle::Off {
                 lowest_cut = lowest_cut.min(s.machine[2] - top);
+                lowest_work = lowest_work.min(s.work[2]);
             }
             if s.paused.as_deref().is_some_and(|p| p.starts_with("Program paused (M0)")) {
                 println!("{} at {t:.0} s", s.paused.as_deref().unwrap_or_default());
@@ -4798,6 +4824,7 @@ mod tests {
         }
         println!("{path}: finished after {t:.0} s simulated, tool changes {changes:?}, work offset {:?}", s.work_offsets[0]);
         println!("lowest the tool went with the spindle on: {lowest_cut:.3} mm from the stock top");
+        println!("and in work coordinates: Z{lowest_work:.3}");
     }
 
     #[test]
