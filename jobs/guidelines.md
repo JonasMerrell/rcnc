@@ -273,7 +273,7 @@ The planning rules that follow:
 
 ## More rules from the real runs
 
-- **Try to keep it to 3 cutters per operation** **(Jonas, 2026-12-03; was a hard limit of 3)**: every change is by hand, so use more only when it clearly buys finish, accuracy or cycle time, and say why in the setup notes.
+- **Keep tool changes as few as possible** **(Jonas, 2026-12-03)**: every change is by hand. Use the fewest that still hit all the accuracy targets and the rest of these guidelines. There is no fixed limit on cutters per operation.
 - **Chamfer tip offset:** about 1 mm below the chamfer's lower edge. The first part's chamfer, cut near the
   tip, had a poor finish. Check the clearance to floors and fixtures.
 - **Z never comes from a raw stock face** **(Jonas)**. The first part came out 16.13 thick against 16 that way.
