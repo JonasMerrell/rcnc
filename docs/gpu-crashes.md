@@ -98,6 +98,7 @@ the filter stops it sooner. A separate motion process would be a large change fo
 2. **The setup sheet (WebView2) still shows over the D3D12 window.** It is a child window over the swap chain.
    If it doesn't show, set `"renderer": "gl"` and tell me.
 3. **No crash over long runs on dx12.** The netdash soak (below) can't reproduce an Intel driver bug.
+   Watch for a fall in the window's frame rate too.
 4. **The guard's stop on the real board, with the spindle OFF:** with rcnc idle and connected, Reset done,
    spindle off, kill rcnc outright: Task Manager → Details, right-click the `cnc-controller.exe` using tens of
    MB or more (the guard uses a few MB) → End task, or `taskkill /F /PID <pid>`. (Closing the window, or End task
@@ -106,6 +107,22 @@ the filter stops it sooner. A separate motion process would be a large change fo
    whether the board answers without a new handshake. Jonas only, at the machine; never mid-cut.
 5. **The filter on a real access violation.** No safe way to cause one on purpose on the mill. The next
    driver crash, if any, should leave a `run_end` `crashed` naming the module, and the spindle off.
+
+## What the netdash soak showed (and didn't)
+
+On netdash under Xvfb with Mesa (software OpenGL, llvmpipe), edc-1.nc with its probing, tool changes and M0s
+taken out, `--sim`, release builds of `dcd74c7` (what the mill runs) and this branch side by side:
+
+- Both cut for 336 s and then stopped on the same sim alarm at the same line (my soak's work offset sent X
+  past the sim's travel: not rcnc). Neither crashed. Memory: this branch 212 → 215 MB over 10 min, the old
+  build 236 → 255 MB.
+- CPU under llvmpipe: 281 % of a core against 318 %. Software OpenGL redraws the whole window on the CPU, so
+  this barely shows the per-frame upload; the measurement that does is the one above (7.3 MB → 4.6 kB a
+  frame).
+- `--renderer=dx12` on Linux (no Direct3D): wgpu failed to make a surface and rcnc restarted itself with
+  `--renderer=gl`, as it would on a PC without D3D12. `--renderer=vulkan` drew the window and the path.
+- **Not reproduced: the crash itself.** It is a bug in Intel's Windows OpenGL driver; Mesa is a different
+  driver, so a soak here can't hit it. Whether D3D12 cures it can only be seen on the mill PC.
 
 ## Updating the Intel driver (Jonas)
 
