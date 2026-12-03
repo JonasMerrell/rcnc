@@ -340,15 +340,20 @@ impl Controller {
         if let Some(r) = &mut self.routine {
             r.hits.clear();
         }
-        let s = self.config.probing.clone();
+        let mut s = self.config.probing.clone();
+        // CLEAR= in the program: bolts or clamps stand on the stock, cross it above them
+        if let Some(clear) = req.clear {
+            s.find_stock.z_clearance = s.find_stock.z_clearance.max(clear);
+        }
         let fs = s.find_stock.clone();
         let start = self.machine_position();
         self.probe_safe_z = Some(start[2]);
         self.info(format!(
-            "Find stock: probing down from machine Z{}; the sides {} mm below the top, size within ±{} mm",
+            "Find stock: probing down from machine Z{}; the sides {} mm below the top, size within ±{} mm; crossing the stock {} mm above its top",
             fmt(start[2]),
             fmt(depth),
-            fmt(tolerance)
+            fmt(tolerance),
+            fmt(fs.z_clearance)
         ));
         let mut steps = probing::touch(&s, 2, false, fs.z_search);
         steps.push(Step::Then(Box::new(move |c, hits| {
@@ -485,7 +490,7 @@ impl Controller {
             let start_x = face - side * (fs.clearance + r);
             let y_out = centre[1] + size[1] / 2.0 + fs.clearance + r;
             let z = self.work_to_machine(2, jaw_z);
-            let above = top + fs.z_clearance;
+            let above = top + fs.z_clearance.max(req.clear.unwrap_or(0.0));
             steps.push(probing::guarded_to(&s, 2, above));
             steps.push(probing::guarded_to(&s, 1, y_out));
             steps.push(probing::guarded_to(&s, 0, start_x));
@@ -638,7 +643,8 @@ impl Controller {
             return self.raise(format!("Find bores: the Ø{} ball doesn't fit Ø{} bores", fmt(2.0 * ball), fmt(r.diameter)));
         }
         let top = self.work_to_machine(2, r.top);
-        let above = top + s.find_stock.z_clearance;
+        // CLEAR= in the program: bolts or clamps stand on the part, travel above them
+        let above = top + s.find_stock.z_clearance.max(r.clear.unwrap_or(0.0));
         // the ball's middle `DEPTH` below the top
         let down = top - r.depth - ball;
         let reach = r.diameter / 2.0 - ball;
