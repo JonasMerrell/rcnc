@@ -112,6 +112,64 @@ pub struct MachineConfig {
     pub wash_down: WashDownSettings,
     /// The run journal and the remote monitor (web page).
     pub monitor: MonitorSettings,
+    /// What draws rcnc's window (applies the next time rcnc starts).
+    pub renderer: Renderer,
+}
+
+/// What draws rcnc's window. The mill PC's Intel OpenGL driver crashed rcnc mid-cut (2026-12-03), so on
+/// Windows `auto` is Direct3D 12, through wgpu; `gl` is the OpenGL renderer rcnc used before.
+/// `rcnc --renderer=...` overrides this for one start. A name rcnc doesn't know reads as `auto`, so a typo
+/// can't cost the other settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Renderer {
+    /// Direct3D 12 on Windows; OpenGL elsewhere.
+    #[default]
+    Auto,
+    /// Direct3D 12 (Windows), through wgpu.
+    Dx12,
+    /// Vulkan, through wgpu.
+    Vulkan,
+    /// OpenGL (glow).
+    Gl,
+}
+
+impl Renderer {
+    pub const ALL: [Renderer; 4] = [Renderer::Auto, Renderer::Dx12, Renderer::Vulkan, Renderer::Gl];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Renderer::Auto => "auto",
+            Renderer::Dx12 => "dx12",
+            Renderer::Vulkan => "vulkan",
+            Renderer::Gl => "gl",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Renderer> {
+        let s = s.trim().to_ascii_lowercase();
+        Renderer::ALL.into_iter().find(|r| r.name() == s).or(match s.as_str() {
+            "opengl" | "glow" => Some(Renderer::Gl),
+            "d3d12" | "directx" | "wgpu" => Some(Renderer::Dx12),
+            _ => None,
+        })
+    }
+
+    /// `auto` made definite for this platform.
+    pub fn resolve(self) -> Renderer {
+        match self {
+            Renderer::Auto if cfg!(windows) => Renderer::Dx12,
+            Renderer::Auto => Renderer::Gl,
+            r => r,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Renderer {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Ok(Renderer::parse(&s).unwrap_or_default())
+    }
 }
 
 /// The run journal (`runs\<time>-<program>.jsonl` in the data folder) and the web monitor.
@@ -351,6 +409,7 @@ impl MachineConfig {
             tool_change: Default::default(),
             wash_down: Default::default(),
             monitor: Default::default(),
+            renderer: Renderer::Auto,
         }
     }
 
@@ -539,6 +598,26 @@ impl MachineConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The renderer is read leniently: a missing or unknown one is `auto`, and never costs the other settings.
+    #[test]
+    fn renderer_setting() {
+        let c: MachineConfig = serde_json::from_str(r#"{"name": "x"}"#).unwrap();
+        assert_eq!(c.renderer, Renderer::Auto);
+        let c: MachineConfig = serde_json::from_str(r#"{"name": "x", "renderer": "gl"}"#).unwrap();
+        assert_eq!(c.renderer, Renderer::Gl);
+        let c: MachineConfig = serde_json::from_str(r#"{"name": "x", "renderer": "OpenGL", "spindle_max_rpm": 1234}"#).unwrap();
+        assert_eq!((c.renderer, c.spindle_max_rpm), (Renderer::Gl, 1234.0));
+        let c: MachineConfig = serde_json::from_str(r#"{"name": "x", "renderer": "dx13", "spindle_max_rpm": 1234}"#).unwrap();
+        assert_eq!((c.renderer, c.spindle_max_rpm), (Renderer::Auto, 1234.0));
+        for r in Renderer::ALL {
+            let json = serde_json::to_string(&MachineConfig { renderer: r, ..MachineConfig::dmc2() }).unwrap();
+            assert!(json.contains(&format!(r#""renderer":"{}""#, r.name())), "{json}");
+            assert_eq!(serde_json::from_str::<MachineConfig>(&json).unwrap().renderer, r);
+        }
+        assert_eq!(Renderer::Dx12.resolve(), Renderer::Dx12);
+        assert_ne!(Renderer::Auto.resolve(), Renderer::Auto);
+    }
 
     #[test]
     fn input_rows_dmc2() {

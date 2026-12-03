@@ -226,11 +226,14 @@ impl Recorder {
         }
     }
 
-    /// rcnc is closing.
-    pub fn shut_down(&mut self, now: f64) {
+    /// rcnc is closing, or has crashed (`crashed`: what happened) and is closing.
+    pub fn shut_down(&mut self, now: f64, crashed: Option<String>) {
         if let Some(snap) = self.prev.clone() {
             if self.run.is_some() {
-                self.end_run(&snap, now, "quit", Some("rcnc closed while the program was running (the controller stops the machine when it closes)".into()));
+                match crashed {
+                    Some(m) => self.end_run(&snap, now, "crashed", Some(m)),
+                    None => self.end_run(&snap, now, "quit", Some("rcnc closed while the program was running (the controller stops the machine when it closes)".into())),
+                }
             }
         }
     }

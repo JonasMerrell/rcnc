@@ -36,8 +36,11 @@ to each journal is `<same name>.nc`, the exact program text that ran.
     probe and E-stop changing), `alarm`, `estop`, `controller_gap` (the controller published nothing for
     over 0.5 s) and `crash` (the window's panic hook).
   - `log`: every message the controller logs, so the listening and VFD feed holds are in it too.
-  - `run_end`: the result (`completed`, `stopped`, `alarm`, `estop`, `disconnected` or `quit`), the
-    executing line, the last line done, and the position.
+  - `run_end`: the result (`completed`, `stopped`, `alarm`, `estop`, `disconnected`, `quit` or `crashed`),
+    the executing line, the last line done, and the position. `crashed` is written by rcnc's crash
+    handler after it has stopped the machine (a panic, or a Windows exception such as a graphics driver's
+    access violation, named with its module and offset), or, when rcnc died in a way it couldn't catch,
+    by the crash guard process with only the result and a message (see `docs/gpu-crashes.md`).
 - Lines are the program's own, 1-based, the same as in the alarms.
 
 ### Executing, done and queued

@@ -2642,6 +2642,8 @@ pub struct ControllerHandle {
     shutdown: mpsc::Sender<mpsc::SyncSender<()>>,
     /// Set once the controller thread has stopped the machine and ended.
     done: Arc<std::sync::atomic::AtomicBool>,
+    /// Set by [`crash_stop`](Self::crash_stop): stop the machine and end, as for `shutdown`.
+    emergency: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ControllerHandle {
@@ -2661,15 +2663,21 @@ impl ControllerHandle {
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let finished = done.clone();
         let end = move || finished.store(true, std::sync::atomic::Ordering::SeqCst);
+        let emergency = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let crashed = emergency.clone();
         thread::Builder::new()
             .name(CONTROLLER_THREAD.into())
             .spawn(move || loop {
                 // Quitting, or the UI is gone (it closed or crashed): never
                 // leave the board with the spindle on and motion queued.
-                let quit = match shutdown_rx.try_recv() {
-                    Ok(ack) => Some(Some(ack)),
-                    Err(mpsc::TryRecvError::Empty) => None,
-                    Err(mpsc::TryRecvError::Disconnected) => Some(None),
+                let quit = if crashed.load(std::sync::atomic::Ordering::SeqCst) {
+                    Some(None)
+                } else {
+                    match shutdown_rx.try_recv() {
+                        Ok(ack) => Some(Some(ack)),
+                        Err(mpsc::TryRecvError::Empty) => None,
+                        Err(mpsc::TryRecvError::Disconnected) => Some(None),
+                    }
                 };
                 if let Some(ack) = quit {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| controller.shut_down()));
@@ -2724,7 +2732,7 @@ impl ControllerHandle {
                 thread::sleep(Duration::from_millis(5));
             })
             .expect("spawn controller thread");
-        ControllerHandle { tx, snapshot, shutdown: shutdown_tx, done }
+        ControllerHandle { tx, snapshot, shutdown: shutdown_tx, done, emergency }
     }
 
     pub fn send(&self, cmd: Command) {
@@ -2736,6 +2744,24 @@ impl ControllerHandle {
             Ok(s) => s.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
+    }
+
+    /// [`shut_down`](Self::shut_down) for a crash handler, running on a thread that has just faulted: it
+    /// only sets a flag and polls, with no allocation and no lock (the faulting thread may hold the heap's,
+    /// or the heap may be what's broken). The controller thread sees the flag within a cycle (5 ms), stops
+    /// the motion, switches the spindle, coolant and drives off and lets the board go, as when rcnc quits.
+    /// True if it said it had, within `timeout`. Must not be called from the controller thread itself.
+    pub fn crash_stop(&self, timeout: Duration) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.emergency.store(true, SeqCst);
+        let deadline = std::time::Instant::now() + timeout;
+        while !self.done.load(SeqCst) {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        true
     }
 
     /// Stop all motion, switch the spindle, coolant and drives off, let the
@@ -2929,6 +2955,26 @@ mod tests {
         assert_eq!(wire.lock().unwrap().disconnects, 1, "the board was let go with outputs off");
         // A second call (the panic hook, then main) is harmless.
         assert!(handle.shut_down(Duration::from_secs(2)));
+    }
+
+    /// A crash in the window's thread (a graphics driver fault): the crash handler's stop needs nothing from
+    /// the UI side, which is frozen and still holds its handle and channels.
+    #[test]
+    fn a_crash_stop_mid_run_stops_the_machine_and_switches_off() {
+        let (mut c, clock, wire) = flaky_setup();
+        c.handle(Command::Load { name: "t".into(), text: "M3 S10000\nM8\nG1 X50 F100\nM30".into() });
+        c.handle(Command::CycleStart);
+        tick(&mut c, &clock, 1200);
+        assert_eq!(c.mode(), Mode::Running);
+        let handle = ControllerHandle::spawn(c);
+        let ui = handle.clone();
+        let start = std::time::Instant::now();
+        assert!(handle.crash_stop(Duration::from_secs(2)));
+        assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
+        assert_eq!(wire.lock().unwrap().disconnects, 1, "the board was let go with outputs off");
+        // then main's own shut_down, if it gets that far, is harmless
+        assert!(ui.shut_down(Duration::from_secs(2)));
+        assert_eq!(wire.lock().unwrap().disconnects, 1);
     }
 
     #[test]

@@ -19,7 +19,8 @@ listen = { workspace = true, features = ["audio"] }
 vfd = { workspace = true, features = ["serial"] }
 # The run journal and the read-only web monitor (snapshots in, nothing back).
 monitor.workspace = true
-eframe = "0.33"
+# wgpu: the window on Direct3D 12 (or Vulkan) rather than the Intel OpenGL driver (main.rs `use_renderer`).
+eframe = { version = "0.33", features = ["wgpu"] }
 # Tool photos in the tool change window.
 egui_extras = { version = "0.33", default-features = false, features = ["file", "image"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
