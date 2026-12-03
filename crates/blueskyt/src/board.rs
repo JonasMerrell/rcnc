@@ -354,6 +354,42 @@ impl Backend for BlueSkyBoard {
     }
 }
 
+/// How [`BlueSkyBoard::stop_after_host_died`] got the board stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    /// It answered the all-off status straight after the abort, on the link as the dead host left it.
+    Answered,
+    /// It didn't, so it was connected again from the start (abort, handshake, configuration) and let go
+    /// with everything off, as rcnc does when it quits.
+    Reconnected,
+}
+
+impl BlueSkyBoard {
+    /// For the crash guard, once rcnc has died without letting the board go: the board has no watchdog, so
+    /// it would play out the motion queued (up to `QUEUE_CAPACITY` segments of 4 ms, about a second) and
+    /// then keep the spindle, coolant and drive enable as they were for good. What Mach3's plugin sends when
+    /// its window is destroyed: abort (0x63, flushes the queue), a status with reset on and every output off,
+    /// and goodbye (0x64). If the board doesn't answer that status, connect from scratch and let it go.
+    pub fn stop_after_host_died(&mut self, config: &MachineConfig) -> Result<Stopped> {
+        if self.transport.is_none() {
+            self.transport = Some((self.open)()?);
+        }
+        self.config = Some(config.clone());
+        self.cached = None;
+        self.send(&proto::simple(cmd::ABORT))?;
+        if self.exchange_status(&Outputs::default(), true).is_ok() {
+            let _ = self.send(&proto::simple(cmd::DISCONNECT));
+            self.transport = None;
+            self.config = None;
+            return Ok(Stopped::Answered);
+        }
+        let connected = self.connect(config);
+        // abort, all off with reset, goodbye: whether or not the connect got all the way
+        self.disconnect();
+        connected.map(|_| Stopped::Reconnected)
+    }
+}
+
 /// Firmware versions the plugin talks to with scrambling on.
 fn identity_uses_scrambling(fw: u32) -> bool {
     fw == 0 || (222..310).contains(&fw) || (312..320).contains(&fw) || fw >= 322
@@ -499,6 +535,49 @@ mod tests {
         fake.lock().unwrap().sent.clear();
         b.abort().unwrap();
         assert_eq!(fake.lock().unwrap().sent.last().unwrap()[63], cmd::ABORT);
+    }
+
+    /// The crash guard's stop: abort, a status with reset on and nothing on, goodbye; no handshake needed.
+    #[test]
+    fn the_crash_guard_stops_the_board_and_switches_everything_off() {
+        let (mut b, fake) = board();
+        assert_eq!(b.stop_after_host_died(&MachineConfig::dmc2()).unwrap(), Stopped::Answered);
+        let sent = fake.lock().unwrap().sent.clone();
+        let cmds: Vec<u8> = sent.iter().map(|p| p[63]).collect();
+        assert_eq!(cmds, vec![cmd::ABORT, cmd::STATUS, cmd::DISCONNECT]);
+        let status = sent[1];
+        let setup = BoardSetup::dmc2();
+        let all_off = proto::status_request(&setup, &HostState { reset: true, outputs: Outputs::default(), max_rpm: 24000.0, z_steps_per_unit: 1.0 });
+        assert_eq!(status[0..4], all_off[0..4], "output bits: drives, spindle, coolant off");
+        assert_eq!((status[4], status[5], status[8]), (0, 0, 1), "spindle duty 0, spindle flag off, reset on");
+    }
+
+    /// A board that doesn't answer without a handshake gets the whole connect, then is let go all off.
+    #[test]
+    fn the_crash_guard_connects_again_if_the_board_does_not_answer() {
+        struct Deaf(Arc<Mutex<FakeBoard>>, bool);
+        impl Transport for Deaf {
+            fn write(&mut self, wire: &Payload) -> Result<()> {
+                if wire[61..64] == proto::HANDSHAKE_SIGNATURE {
+                    self.1 = true;
+                }
+                FakeTransport(self.0.clone()).write(wire)
+            }
+            fn read(&mut self, t: Duration) -> Result<Option<Payload>> {
+                // nothing until it has had a handshake
+                if self.1 { FakeTransport(self.0.clone()).read(t) } else { Ok(None) }
+            }
+        }
+        let fake = Arc::new(Mutex::new(FakeBoard { position: [-1600, 93073, 1600, 0, 0], ..Default::default() }));
+        let f = fake.clone();
+        let mut b = BlueSkyBoard::with_transport(BoardSetup::dmc2(), move || Ok(Box::new(Deaf(f.clone(), false)) as Box<dyn Transport>));
+        assert_eq!(b.stop_after_host_died(&MachineConfig::dmc2()).unwrap(), Stopped::Reconnected);
+        let sent = fake.lock().unwrap().sent.clone();
+        let cmds: Vec<u8> = sent.iter().map(|p| p[63]).collect();
+        assert_eq!(&cmds[..2], &[cmd::ABORT, cmd::STATUS]);
+        assert_eq!(&cmds[cmds.len() - 3..], &[cmd::ABORT, cmd::STATUS, cmd::DISCONNECT]);
+        let last_status = sent[sent.len() - 2];
+        assert_eq!((last_status[5], last_status[8]), (0, 1), "spindle off, reset on");
     }
 
     #[test]

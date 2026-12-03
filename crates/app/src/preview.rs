@@ -1,7 +1,7 @@
 //! Toolpath preview: runs the program through the interpreter and draws the
 //! path with an orbiting orthographic camera.
 
-use eframe::egui::{self, Color32, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use gcode::{Axes, Op};
 use machine::planner::op_to_moves;
 
@@ -149,8 +149,8 @@ pub struct Camera {
     pan: Vec2,
     center: [f32; 3],
     fit_pending: bool,
-    /// The path as last drawn, and what for.
-    mesh: Option<(MeshKey, std::sync::Arc<egui::Mesh>)>,
+    /// The path as last drawn into a texture, and what for.
+    raster: Option<(MeshKey, egui::TextureHandle)>,
 }
 
 impl Default for Camera {
@@ -162,7 +162,7 @@ impl Default for Camera {
             pan: Vec2::ZERO,
             center: [0.0; 3],
             fit_pending: true,
-            mesh: None,
+            raster: None,
         }
     }
 }
@@ -249,54 +249,122 @@ struct MeshKey {
     colors: [Color32; 2],
 }
 
-/// Rapids first so cuts draw on top. Moves that join up become one
-/// polyline, leaving out points within a pixel of the last one kept.
-fn path_mesh(cam: &Camera, rect: Rect, path: &Toolpath, colors: &Colors, pixels_per_point: f32) -> egui::Mesh {
-    let mut tess = egui::epaint::Tessellator::new(pixels_per_point, Default::default(), [1, 1], Vec::new());
-    tess.set_clip_rect(rect);
-    let mut mesh = egui::Mesh::default();
+/// The path drawn into an image of `rect` at `pixels_per_point`, cuts over rapids. Moves that join up become
+/// one polyline, leaving out points within `MIN_PIXELS` of the last one kept.
+///
+/// An image rather than a mesh: the window repaints 30 times a second while a program runs, and egui sends
+/// every mesh to the graphics driver again on every frame. A 47 000-line program (edc-1.nc, 100 000 moves)
+/// made a 219 000-vertex mesh, 7.3 MB sent 30 times a second for the whole run; the Intel OpenGL driver on
+/// the mill PC crashed twice in one day doing that. The image goes to the driver once, when the view or the
+/// path changes, and each frame after that draws one textured rectangle.
+fn path_image(cam: &Camera, rect: Rect, path: &Toolpath, colors: &Colors, pixels_per_point: f32) -> egui::ColorImage {
+    let w = (rect.width() * pixels_per_point).round().max(1.0) as usize;
+    let h = (rect.height() * pixels_per_point).round().max(1.0) as usize;
     let project = cam.projector(rect);
     let visible = rect.expand(50.0);
-    for rapid in [true, false] {
-        let stroke = if rapid {
-            Stroke::new(0.8_f32, colors.rapid)
-        } else {
-            Stroke::new(1.3_f32, colors.feed)
-        };
-        let mut line: Vec<Pos2> = Vec::new();
-        let mut flush = |line: &mut Vec<Pos2>, mesh: &mut egui::Mesh| {
-            if line.len() >= 2 {
-                if rapid {
-                    for shape in Shape::dashed_line(line, stroke, 4.0, 4.0) {
-                        tess.tessellate_shape(shape, mesh);
-                    }
-                } else {
-                    tess.tessellate_shape(Shape::line(std::mem::take(line), stroke), mesh);
-                }
-            }
-            line.clear();
-        };
+    // to the image's pixels
+    let px = |p: Pos2| [(p.x - rect.min.x) * pixels_per_point, (p.y - rect.min.y) * pixels_per_point];
+    let mut layers = [Coverage::new(w, h), Coverage::new(w, h)];
+    for (layer, rapid) in layers.iter_mut().zip([true, false]) {
+        let half = if rapid { 0.4 } else { 0.65 } * pixels_per_point;
+        let dash = rapid.then_some(4.0 * pixels_per_point);
+        // how far along the polyline, for the dashes
+        let mut along = 0.0;
+        let mut last: Option<Pos2> = None;
         for s in path.segs.iter().filter(|s| s.rapid == rapid) {
             let a = project(s.a);
             let b = project(s.b);
             if !visible.contains(a) && !visible.contains(b) {
-                flush(&mut line, &mut mesh);
+                last = None;
                 continue;
             }
-            match line.last() {
-                Some(last) if last.distance(a) <= MIN_PIXELS => {}
+            let from = match last {
+                Some(l) if l.distance(a) <= MIN_PIXELS => l,
                 _ => {
-                    flush(&mut line, &mut mesh);
-                    line.push(a);
+                    along = 0.0;
+                    a
                 }
-            }
-            if line.last().is_some_and(|last| last.distance(b) > MIN_PIXELS) {
-                line.push(b);
+            };
+            last = Some(from);
+            if from.distance(b) > MIN_PIXELS {
+                along = layer.segment(px(from), px(b), half, dash, along);
+                last = Some(b);
             }
         }
-        flush(&mut line, &mut mesh);
     }
-    mesh
+    let [rapids, feeds] = layers;
+    let (fc, rc) = (colors.feed, colors.rapid);
+    let pixels = rapids
+        .cov
+        .iter()
+        .zip(&feeds.cov)
+        .map(|(&r, &f)| {
+            if r == 0 && f == 0 {
+                return Color32::TRANSPARENT;
+            }
+            // premultiplied: the cut over the rapid
+            let (f, r) = (f as u32, r as u32 * (255 - f as u32) / 255);
+            let mix = |a: u8, b: u8| ((a as u32 * f + b as u32 * r) / 255) as u8;
+            Color32::from_rgba_premultiplied(mix(fc.r(), rc.r()), mix(fc.g(), rc.g()), mix(fc.b(), rc.b()), (f + r).min(255) as u8)
+        })
+        .collect();
+    egui::ColorImage { size: [w, h], pixels, source_size: Vec2::new(w as f32, h as f32) }
+}
+
+/// One colour's anti-aliased lines: how much of each pixel they cover (0-255). Where lines cross or join,
+/// the most any of them covers, so joins don't come out darker.
+struct Coverage {
+    w: usize,
+    h: usize,
+    cov: Vec<u8>,
+}
+
+impl Coverage {
+    fn new(w: usize, h: usize) -> Self {
+        Coverage { w, h, cov: vec![0; w * h] }
+    }
+
+    /// A line `half` pixels either side of a to b (pixel coordinates, pixel centres at .5), dashed `dash` on
+    /// and `dash` off if given, starting `along` into the dash pattern. Returns where the pattern is at b.
+    fn segment(&mut self, a: [f32; 2], b: [f32; 2], half: f32, dash: Option<f32>, along: f32) -> f32 {
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let len = (d[0] * d[0] + d[1] * d[1]).sqrt();
+        if len < 1e-6 {
+            return along;
+        }
+        // Step along the longer axis, a column (or row) of pixels at a time; down each, the distance from
+        // the line changes by the same amount from one pixel to the next.
+        let (major, minor) = if d[0].abs() >= d[1].abs() { (0, 1) } else { (1, 0) };
+        let slope = d[minor] / d[major];
+        let reach = (half + 0.5) * (1.0 + slope * slope).sqrt();
+        // distance from the line per pixel across it, and the cross product's scale
+        let across = (d[major] / len).abs();
+        let limit = [self.w as i64, self.h as i64];
+        let (lo, hi) = (a[major].min(b[major]), a[major].max(b[major]));
+        let (lo, hi) = (((lo - 0.5).ceil() as i64).max(0), ((hi - 0.5).floor() as i64).min(limit[major] - 1));
+        for i in lo..=hi {
+            let c = i as f32 + 0.5;
+            let t = (c - a[major]) / d[major];
+            if let Some(dash) = dash {
+                if (along + t * len).rem_euclid(2.0 * dash) >= dash {
+                    continue;
+                }
+            }
+            // the line's centre in this column
+            let m = a[minor] + t * d[minor];
+            let (jlo, jhi) = (((m - reach).ceil() as i64).max(0), ((m + reach).floor() as i64).min(limit[minor] - 1));
+            for j in jlo..=jhi {
+                let cover = half + 0.5 - (j as f32 + 0.5 - m).abs() * across;
+                if cover <= 0.0 {
+                    continue;
+                }
+                let (x, y) = if major == 0 { (i as usize, j as usize) } else { (j as usize, i as usize) };
+                let v = &mut self.cov[y * self.w + x];
+                *v = (*v).max((cover.min(1.0) * 255.0) as u8);
+            }
+        }
+        along + len
+    }
 }
 
 pub fn draw(
@@ -415,11 +483,8 @@ pub fn draw(
         painter.line_segment([o, cam.project(rect, p)], Stroke::new(2.0_f32, c));
     }
 
-    // The path, as a mesh built once and kept until the view or the path
-    // changes. A CAM program of a million tiny moves would otherwise be
-    // projected and tessellated every frame (300 ms a frame for a million
-    // moves), and the window repaints 30 times a second while a program
-    // runs: Stop, the DRO and the jog buttons would all lag.
+    // The path, as an image drawn once and kept until the view or the path changes (see `path_image`):
+    // only this one rectangle goes to the graphics driver each frame.
     let key = MeshKey {
         path: (path.segs.as_ptr() as usize, path.segs.len()),
         view: [cam.yaw, cam.pitch, cam.zoom, cam.pan.x, cam.pan.y, cam.center[0], cam.center[1], cam.center[2]],
@@ -427,15 +492,20 @@ pub fn draw(
         pixels_per_point: ui.ctx().pixels_per_point(),
         colors: [colors.feed, colors.rapid],
     };
-    let mesh = match &cam.mesh {
-        Some((k, mesh)) if *k == key => mesh.clone(),
-        _ => {
-            let mesh = std::sync::Arc::new(path_mesh(cam, rect, path, colors, key.pixels_per_point));
-            cam.mesh = Some((key, mesh.clone()));
-            mesh
+    if cam.raster.as_ref().is_none_or(|(k, _)| *k != key) {
+        let image = path_image(cam, rect, path, colors, key.pixels_per_point);
+        match &mut cam.raster {
+            Some((k, texture)) => {
+                texture.set(image, egui::TextureOptions::LINEAR);
+                *k = key;
+            }
+            None => cam.raster = Some((key, ui.ctx().load_texture("toolpath", image, egui::TextureOptions::LINEAR))),
         }
-    };
-    painter.add(Shape::mesh(mesh));
+    }
+    if let Some((_, texture)) = &cam.raster {
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        painter.image(texture.id(), rect, uv, Color32::WHITE);
+    }
     // The line running now, on top.
     if let Some(active) = active_line {
         for s in path.segs.iter().filter(|s| s.line == active) {
@@ -482,7 +552,20 @@ mod tests {
         Toolpath { segs, min: [0.0, 0.0, -3.0], max: [100.0, n as f64 / 2000.0 * 0.2, 0.0], ..Default::default() }
     }
 
-    fn frame_time(path: &Toolpath) -> (std::time::Duration, usize) {
+    /// What one steady frame sends to the graphics driver.
+    struct FrameCost {
+        time: std::time::Duration,
+        vertices: usize,
+        indices: usize,
+        /// Texture bytes uploaded on a steady frame (the view not changing).
+        texture_bytes: usize,
+    }
+
+    fn texture_bytes(out: &egui::FullOutput) -> usize {
+        out.textures_delta.set.iter().map(|(_, d)| d.image.width() * d.image.height() * 4).sum()
+    }
+
+    fn frame_cost(path: &Toolpath) -> FrameCost {
         let ctx = egui::Context::default();
         let mut cam = Camera::default();
         let colors = Colors {
@@ -501,37 +584,108 @@ mod tests {
             let out = ctx.run(input(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| draw(ui, cam, path, [0.0; 6], Some(500), None, &colors));
             });
-            ctx.tessellate(out.shapes, out.pixels_per_point)
+            let bytes = texture_bytes(&out);
+            (ctx.tessellate(out.shapes, out.pixels_per_point), bytes)
         };
         let start = std::time::Instant::now();
-        frame(&mut cam);
-        eprintln!("first frame (builds the mesh): {:?}", start.elapsed());
-        let mut best = std::time::Duration::MAX;
-        let mut meshes = Vec::new();
+        let (_, first) = frame(&mut cam);
+        eprintln!("first frame (draws the path's image): {:?}, {first} texture bytes", start.elapsed());
+        let mut cost = FrameCost { time: std::time::Duration::MAX, vertices: 0, indices: 0, texture_bytes: 0 };
         for _ in 0..5 {
             let start = std::time::Instant::now();
-            meshes = frame(&mut cam);
-            best = best.min(start.elapsed());
+            let (meshes, bytes) = frame(&mut cam);
+            cost.time = cost.time.min(start.elapsed());
+            cost.texture_bytes = cost.texture_bytes.max(bytes);
+            (cost.vertices, cost.indices) = meshes
+                .iter()
+                .map(|m| match &m.primitive {
+                    egui::epaint::Primitive::Mesh(m) => (m.vertices.len(), m.indices.len()),
+                    _ => (0, 0),
+                })
+                .fold((0, 0), |(v, i), (a, b)| (v + a, i + b));
         }
-        let vertices = meshes
-            .iter()
-            .map(|m| match &m.primitive {
-                egui::epaint::Primitive::Mesh(m) => m.vertices.len(),
-                _ => 0,
-            })
-            .sum();
-        (best, vertices)
+        cost
     }
 
-    /// Drawing a million-move program must not stall the window (it
-    /// repaints at 30 Hz while a program runs). Release build: 315 ms a
-    /// frame and 8M vertices when every move was its own shape; about 15 ms
-    /// with the cached mesh.
+    /// Drawing a big program must not stall the window, nor send the path to the graphics driver again on
+    /// every frame (it repaints at 30 Hz while a program runs). Release build: 315 ms a frame and 8M
+    /// vertices when every move was its own shape; then about 15 ms and up to 2M vertices (40 MB a frame)
+    /// with a cached mesh; now a few hundred vertices and nothing uploaded on a frame where the view stays.
     #[test]
     fn big_programs_draw_quickly() {
         let path = dense_path(1_000_000);
-        let (t, vertices) = frame_time(&path);
-        eprintln!("1M moves: {t:?}, {vertices} vertices");
-        assert!(vertices < 2_000_000, "{vertices} vertices");
+        let cost = frame_cost(&path);
+        eprintln!("1M moves: {:?}, {} vertices, {} texture bytes a frame", cost.time, cost.vertices, cost.texture_bytes);
+        assert!(cost.vertices < 2_000, "{} vertices", cost.vertices);
+        assert_eq!(cost.texture_bytes, 0, "the path's image is uploaded again on a frame where nothing changed");
+    }
+
+    /// The image has the path in it, in the feed colour, where the camera puts it.
+    #[test]
+    fn path_image_draws_the_path() {
+        let path = dense_path(4_000);
+        let mut cam = Camera::default();
+        cam.top();
+        let rect = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(300.0, 200.0));
+        let colors = Colors {
+            feed: Color32::from_rgb(0, 200, 255),
+            rapid: Color32::GRAY,
+            active: Color32::YELLOW,
+            tool: Color32::RED,
+            envelope: Color32::DARK_GRAY,
+            background: Color32::BLACK,
+        };
+        // fit the path to the rect, as the first draw would
+        cam.center = [50.0, 0.2, -1.5];
+        cam.zoom = 2.5;
+        let image = path_image(&cam, rect, &path, &colors, 2.0);
+        assert_eq!(image.size, [600, 400]);
+        let lit = image.pixels.iter().filter(|p| p.a() > 128).count();
+        let feed = image.pixels.iter().filter(|p| p.a() == 255 && p.b() == 255 && p.r() == 0).count();
+        assert!(lit > 1_000, "{lit} pixels drawn");
+        assert!(feed > 500, "{feed} pixels in the feed colour");
+        // the middle of the path (x = 50 mm, the camera's centre) is drawn near the middle of the image
+        let row = |y: usize| (0..600).filter(|&x| image.pixels[y * 600 + x].a() > 128).count();
+        assert!((195..205).any(|y| row(y) > 100), "nothing drawn across the middle");
+    }
+
+    /// What a real program costs to draw: `RCNC_PREVIEW_NC=edc-1.nc cargo test --release -p cnc-app
+    /// measure_program -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn measure_program() {
+        let Ok(file) = std::env::var("RCNC_PREVIEW_NC") else { return };
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut setup = Setup::default();
+        for (n, t) in machine::controller::header_tools(&text) {
+            setup.tools.insert(n, t);
+        }
+        let start = std::time::Instant::now();
+        let path = Toolpath::build(&text, &setup);
+        eprintln!("{file}: {} lines, {} segments, built in {:?}, error {:?}", text.lines().count(), path.segs.len(), start.elapsed(), path.error);
+        let cost = frame_cost(&path);
+        eprintln!("steady frame {:?}: {} vertices, {} indices, {} texture bytes", cost.time, cost.vertices, cost.indices, cost.texture_bytes);
+        // and a look at it: RCNC_PREVIEW_PNG=out.png
+        if let Ok(png) = std::env::var("RCNC_PREVIEW_PNG") {
+            let mut cam = Camera::default();
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0));
+            cam.center = std::array::from_fn(|i| ((path.min[i] + path.max[i]) / 2.0) as f32);
+            cam.zoom = 2.5;
+            let colors = Colors {
+                feed: Color32::from_rgb(0x4f, 0x9c, 0xf9),
+                rapid: Color32::from_rgb(0x6b, 0x72, 0x80),
+                active: Color32::YELLOW,
+                tool: Color32::RED,
+                envelope: Color32::DARK_GRAY,
+                background: Color32::BLACK,
+            };
+            let image = path_image(&cam, rect, &path, &colors, 1.25);
+            let rgba: Vec<u8> = image.pixels.iter().flat_map(|p| {
+                // over the preview's dark background
+                let k = 255 - p.a() as u32;
+                [p.r() as u32 + 0x1a * k / 255, p.g() as u32 + 0x1d * k / 255, p.b() as u32 + 0x23 * k / 255, 255].map(|v| v as u8)
+            }).collect();
+            image::RgbaImage::from_raw(image.size[0] as u32, image.size[1] as u32, rgba).unwrap().save(&png).unwrap();
+        }
     }
 }

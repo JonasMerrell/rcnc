@@ -805,6 +805,7 @@ impl App {
                 labelled(ui, "Home pull-off", &mut draft.home_pulloff, 0.1, " mm");
                 labelled(ui, "Slow home speed", &mut draft.home_latch_speed, 0.01, " × seek");
             });
+            renderer_setting(ui, &mut draft.renderer);
             ui.add_space(10.0);
             if let Some(cmd) = home_test_section(ui, &s, &mut self.ht_axis, &mut self.ht_cycles, &mut self.ht_away) {
                 self.machine.send(cmd);
@@ -861,6 +862,35 @@ impl App {
             }
             Err(e) => self.draft.import_notes = vec![format!("Could not import {}: {e}", path.display())],
         }
+    }
+}
+
+/// What draws the window: applies the next time rcnc starts.
+fn renderer_setting(ui: &mut egui::Ui, renderer: &mut machine::Renderer) {
+    use machine::Renderer;
+    let label = |r: Renderer| match r {
+        Renderer::Auto if cfg!(windows) => "Automatic (Direct3D 12)",
+        Renderer::Auto => "Automatic (OpenGL)",
+        Renderer::Dx12 => "Direct3D 12",
+        Renderer::Vulkan => "Vulkan",
+        Renderer::Gl => "OpenGL (as before December 2026)",
+    };
+    ui.horizontal(|ui| {
+        ui.label("Window drawn with");
+        egui::ComboBox::from_id_salt("renderer").selected_text(label(*renderer)).show_ui(ui, |ui| {
+            for r in Renderer::ALL {
+                ui.selectable_value(renderer, r, label(r));
+            }
+        });
+    })
+    .response
+    .on_hover_text(
+        "Applies the next time rcnc starts. The Intel OpenGL driver crashed rcnc mid-cut; Direct3D 12 uses a \
+         different part of the driver. If one won't start, rcnc falls back to OpenGL by itself. \
+         Also: cnc-controller --renderer=gl for one start.",
+    );
+    if let Some(now) = crate::app::RENDERER.get() {
+        ui.label(RichText::new(format!("Now: {}", label(*now))).size(12.0).color(MUTED));
     }
 }
 

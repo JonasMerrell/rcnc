@@ -227,6 +227,29 @@ pub fn file_name(unix: f64, program: &str) -> String {
     format!("{}-{}-{clean}.jsonl", &t[..8], &t[9..])
 }
 
+/// For the crash guard, once rcnc has died: if the newest journal in `dir` was being written in the last
+/// `recent` and has no `run_end`, end it with `result` and `message`. Returns the journal it ended. A
+/// journal that already ended (the crash handler got that far, or no run was going) is left alone, and so
+/// is an older one left without an end by an earlier kill: it can't be this death's.
+pub fn end_unended(dir: &Path, now: f64, recent: Duration, result: &str, message: &str) -> std::io::Result<Option<PathBuf>> {
+    let newest = std::fs::read_dir(dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        .max_by(|a, b| a.file_name().cmp(&b.file_name()));
+    let Some(path) = newest else { return Ok(None) };
+    let fresh = std::fs::metadata(&path)?.modified()?.elapsed().map_or(true, |age| age <= recent);
+    if !fresh || read(&path)?.records.iter().any(|r| r["ev"] == "run_end") {
+        return Ok(None);
+    }
+    let mut f = OpenOptions::new().append(true).open(&path)?;
+    // on a line of its own, whatever the last write left
+    let line = record_line(now, "run_end", json!({"result": result, "message": message}));
+    f.write_all(format!("\n{line}").as_bytes())?;
+    f.sync_data()?;
+    Ok(Some(path))
+}
+
 /// A name the server may open: a journal or program copy file name, nothing that leaves the folder.
 pub fn safe_name(name: &str) -> bool {
     !name.is_empty()
@@ -249,6 +272,33 @@ pub fn fnv64(text: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_crash_guard_ends_only_a_fresh_unended_journal() {
+        let dir = std::env::temp_dir().join(format!("rcnc-journal-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let recent = Duration::from_secs(120);
+        assert_eq!(end_unended(&dir, 1.0, recent, "crashed", "m").unwrap(), None, "no journals");
+        // an older run that ended, and the newest cut off mid-line by the crash
+        let old = dir.join("20261203-010000Z-edc-1.jsonl");
+        std::fs::write(&old, format!("{}{}", record_line(1.0, "run_start", json!({})), record_line(2.0, "run_end", json!({"result": "completed"})))).unwrap();
+        let new = dir.join("20261203-020000Z-edc-1.jsonl");
+        std::fs::write(&new, format!("{}{{\"t\": 4, \"ev\": \"li", record_line(3.0, "run_start", json!({})))).unwrap();
+        assert_eq!(end_unended(&dir, 5.0, recent, "crashed", "rcnc died").unwrap(), Some(new.clone()));
+        let r = read(&new).unwrap();
+        let end = r.records.last().unwrap();
+        assert_eq!((end["ev"].as_str(), end["result"].as_str(), end["message"].as_str()), (Some("run_end"), Some("crashed"), Some("rcnc died")));
+        assert_eq!(r.bad_lines, 1, "the half line stays as it was, on its own");
+        // once is enough
+        assert_eq!(end_unended(&dir, 6.0, recent, "crashed", "again").unwrap(), None);
+        assert_eq!(read(&new).unwrap().records.len(), r.records.len());
+        // the newest without an end but not written lately: an earlier kill's, not this one's
+        let stale = dir.join("20261203-030000Z-other.jsonl");
+        std::fs::write(&stale, record_line(7.0, "run_start", json!({}))).unwrap();
+        assert_eq!(end_unended(&dir, 8.0, Duration::ZERO, "crashed", "m").unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     fn temp(name: &str) -> PathBuf {

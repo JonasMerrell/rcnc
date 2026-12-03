@@ -1,7 +1,9 @@
 //! CNC controller desktop app: a modern replacement for Mach3.
 
 mod app;
+mod crash;
 mod dialog;
+mod guard;
 mod link;
 mod preview;
 mod sheet;
@@ -14,7 +16,7 @@ use blueskyt::BlueSkyBoard;
 use machine::backend::Backend;
 use machine::sim::{RealClock, Simulator};
 use machine::store;
-use machine::{Controller, ControllerHandle, MachineConfig};
+use machine::{Controller, ControllerHandle, MachineConfig, Renderer};
 
 /// Which rcnc this is: the version, the git commit it was built from, and
 /// "+dirty" if it was built with uncommitted changes. Shown in the top left
@@ -27,8 +29,11 @@ pub const VERSION: &str = concat!(
 /// Built with uncommitted changes, so the commit alone doesn't say what's running.
 pub const DIRTY: bool = !env!("RCNC_DIRTY").is_empty();
 
-const USAGE: &str = "usage: cnc-controller [--sim [--sim-stock=X,Y,H] [--sim-bores=X,Y;X,Y [--sim-chips]] [--sim-audio=cut.wav]] [program.nc]
+const USAGE: &str = "usage: cnc-controller [--renderer=auto|dx12|vulkan|gl] [--sim [--sim-stock=X,Y,H] [--sim-bores=X,Y;X,Y [--sim-chips]] [--sim-audio=cut.wav]] [program.nc]
 
+  --renderer=R         what draws the window, for this start (machine.json \"renderer\" otherwise):
+                       auto (Direct3D 12 on Windows, OpenGL elsewhere), dx12, vulkan or gl (OpenGL,
+                       as before 2026-12)
   --sim                run against the built-in simulator instead of the DMC2's USB board
   -V, --version        print which rcnc build this is
   --sim-stock=X,Y,H    put an X by Y mm block, H mm tall, in the middle of the simulator's table
@@ -43,14 +48,26 @@ fn main() -> eframe::Result<()> {
     if args.get(1).map(String::as_str) == Some(dialog::PICK_FILE) {
         dialog::child_main(&args[2..]);
     }
+    // the crash guard, in its own process (see guard.rs)
+    if args.get(1).map(String::as_str) == Some(guard::ARG) {
+        guard::child_main(&args[2..]);
+    }
     let mut simulate = false;
     let mut program = None;
     let mut stock = None;
     let mut bores: Vec<[f64; 2]> = vec![];
     let mut chips = false;
+    let mut renderer = None;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--sim" => simulate = true,
+            _ if arg.starts_with("--renderer=") => match Renderer::parse(&arg["--renderer=".len()..]) {
+                Some(r) => renderer = Some(r),
+                None => {
+                    eprintln!("--renderer is auto, dx12, vulkan or gl\n{USAGE}");
+                    std::process::exit(2);
+                }
+            },
             "--sim-chips" => chips = true,
             _ if arg.starts_with("--sim-bores=") => {
                 for xy in arg["--sim-bores=".len()..].split(';').filter(|v| !v.trim().is_empty()) {
@@ -130,6 +147,8 @@ fn main() -> eframe::Result<()> {
         timeBeginPeriod(1);
     }
     let monitor_settings = config.monitor.clone();
+    let renderer = renderer.unwrap_or(config.renderer).resolve();
+    let _ = app::RENDERER.set(renderer);
     let mut controller = Controller::new(config, backend, clock);
     controller.persist_to(data.clone());
     if let Some(e) = settings_error {
@@ -142,10 +161,24 @@ fn main() -> eframe::Result<()> {
     let version = format!("rcnc {VERSION}{}", if DIRTY { " +dirty" } else { "" });
     let monitor = Arc::new(monitor::Monitor::start(snapshots, dropped, monitor::Options { data_dir: data.clone(), settings: monitor_settings, version }));
     stop_machine_on_panic(handle.clone(), monitor.crash_note());
+    // A crash a panic hook can't see (a graphics driver's access violation): stop the machine, note it.
+    crash::install(handle.clone(), monitor.crash_note());
+    // and, from outside, one nothing in here can see (a kill, a fail-fast)
+    let guard = if simulate {
+        None
+    } else {
+        match guard::Guard::spawn(&data) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                handle.send(machine::Command::Note(format!("The crash guard didn't start ({e}): if rcnc dies, the board isn't stopped for it")));
+                None
+            }
+        }
+    };
     let sheets = Arc::new(sheet::Sheets::new(data.join("sheets")));
     link::spawn(handle.clone(), sheets.clone());
     let web_data = data.join("webview");
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(format!("rcnc {VERSION}{}", if DIRTY { " +dirty" } else { "" }))
             .with_icon(icon())
@@ -155,13 +188,21 @@ fn main() -> eframe::Result<()> {
             .with_maximized(true),
         ..Default::default()
     };
+    use_renderer(&mut options, renderer);
+    eprintln!("rcnc {VERSION}: window drawn with {}", renderer.name());
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ui_handle = handle.clone();
     let result = eframe::run_native(
         "CNC Controller",
         options,
         Box::new({
             let monitor = monitor.clone();
-            move |cc| Ok(Box::new(app::App::new(cc, ui_handle, sheets, web_data, monitor).with_program(program.map(Into::into))))
+            let started = started.clone();
+            let program = program.clone();
+            move |cc| {
+                started.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(Box::new(app::App::new(cc, ui_handle, sheets, web_data, monitor).with_program(program.map(Into::into))))
+            }
         }),
     );
     // The window is gone, however it went: the machine must not keep going
@@ -171,7 +212,42 @@ fn main() -> eframe::Result<()> {
     }
     // then the end of the run's journal, if one was going
     monitor.shut_down(Duration::from_secs(1));
+    // the board is let go: the guard has nothing to do
+    if let Some(g) = guard {
+        g.release();
+    }
+    // wgpu couldn't make a window here (no Direct3D 12 or Vulkan adapter): start again with OpenGL, the
+    // board let go meanwhile. Only before the window ever opened: never a restart in the middle of things.
+    if let Err(e) = &result {
+        if renderer != Renderer::Gl && !started.load(std::sync::atomic::Ordering::SeqCst) {
+            eprintln!("the {} renderer could not start ({e}): starting again with OpenGL", renderer.name());
+            let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("--renderer=")).collect();
+            match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(args).arg("--renderer=gl").spawn()) {
+                Ok(_) => return Ok(()),
+                Err(e) => eprintln!("could not start again: {e}"),
+            }
+        }
+    }
     result
+}
+
+/// Draw the window with `renderer`: wgpu on the one graphics API asked for (never its OpenGL backend,
+/// which on Windows is the same Intel driver as glow), or glow (OpenGL).
+fn use_renderer(options: &mut eframe::NativeOptions, renderer: Renderer) {
+    use eframe::egui_wgpu::{WgpuSetup, WgpuSetupCreateNew};
+    use eframe::wgpu;
+    let backends = match renderer {
+        Renderer::Gl | Renderer::Auto => {
+            options.renderer = eframe::Renderer::Glow;
+            return;
+        }
+        Renderer::Dx12 => wgpu::Backends::DX12,
+        Renderer::Vulkan => wgpu::Backends::VULKAN,
+    };
+    options.renderer = eframe::Renderer::Wgpu;
+    let mut setup = WgpuSetupCreateNew::default();
+    setup.instance_descriptor.backends = backends;
+    options.wgpu_options.wgpu_setup = WgpuSetup::CreateNew(setup);
 }
 
 /// The window and taskbar icon (the .exe's own icon is set by build.rs).
@@ -197,9 +273,10 @@ fn stop_machine_on_panic(handle: ControllerHandle, crash: monitor::CrashNote) {
         let thread = std::thread::current();
         if thread.name() == Some("main") {
             eprintln!("rcnc crashed: stopping the machine");
+            // the run's journal ends as crashed, after the machine is stopped
+            crash.mark(monitor::Crash::Panic(info.to_string()));
             handle.shut_down(SHUTDOWN_WAIT);
-            // in the run's journal, after the machine is stopped
-            crash.write(&format!("the window's thread panicked: {info}"));
+            crash.wait_closed(Duration::from_secs(1));
         }
     }));
 }

@@ -76,14 +76,51 @@ impl MonitorLink {
     }
 }
 
-/// Lets the panic hook note a crash in the journal of the run going on, from any thread.
+/// What crashed rcnc, for the run's `run_end` (`result: "crashed"`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Crash {
+    /// A Windows exception nothing handled (an access violation in a graphics driver, say): its code, the
+    /// address, and the module that was running there with the offset into it. Plain data, so a crash
+    /// handler can note it without allocating.
+    Exception { code: u32, address: usize, module: [u8; 64], offset: usize },
+    /// A panic in the window's thread.
+    Panic(String),
+}
+
+impl Crash {
+    pub fn message(&self) -> String {
+        match self {
+            Crash::Exception { code, address, module, offset } => {
+                let name = String::from_utf8_lossy(module.split(|&b| b == 0).next().unwrap_or(&[])).into_owned();
+                let what = match code {
+                    0xC000_0005 => " (access violation)",
+                    0xC000_00FD => " (stack overflow)",
+                    0xC000_001D => " (illegal instruction)",
+                    0xC000_0374 => " (heap corruption)",
+                    _ => "",
+                };
+                let place = if name.is_empty() { format!("at {address:#x}") } else { format!("in {name}+{offset:#x}") };
+                format!("rcnc crashed: exception {code:#010x}{what} {place}. The crash handler stopped the machine (motion aborted; spindle, coolant and drives off) before Windows closed rcnc.")
+            }
+            Crash::Panic(m) => format!("rcnc crashed: the window's thread panicked: {m}. The machine was stopped before it closed."),
+        }
+    }
+}
+
+/// Lets a crash handler (the panic hook, the Windows exception filter) note a crash in the journal of the run
+/// going on, from any thread.
 #[derive(Clone, Default)]
-pub struct CrashNote(Arc<Mutex<Option<PathBuf>>>);
+pub struct CrashNote {
+    path: Arc<Mutex<Option<PathBuf>>>,
+    crash: Arc<std::sync::OnceLock<Crash>>,
+    /// The monitor thread has ended the journal and stopped.
+    closed: Arc<AtomicBool>,
+}
 
 impl CrashNote {
     /// Append a `crash` record to the current journal, if a run is going (and the lock is free).
     pub fn write(&self, message: &str) {
-        let Ok(guard) = self.0.try_lock() else { return };
+        let Ok(guard) = self.path.try_lock() else { return };
         let Some(path) = guard.clone() else { return };
         drop(guard);
         use std::io::Write;
@@ -95,8 +132,31 @@ impl CrashNote {
         }
     }
 
+    /// rcnc is crashing: when the controller stops and the run ends, its `run_end` says `crashed`, with
+    /// this. The first one counts. Allocates nothing for an [`Crash::Exception`].
+    pub fn mark(&self, crash: Crash) {
+        let _ = self.crash.set(crash);
+    }
+
+    pub fn crashed(&self) -> Option<&Crash> {
+        self.crash.get()
+    }
+
+    /// Wait (polling, with no allocation or lock) until the monitor has ended the run's journal, after the
+    /// controller has stopped; true if it did within `timeout`.
+    pub fn wait_closed(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !self.closed.load(Ordering::SeqCst) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
+    }
+
     fn set(&self, path: Option<PathBuf>) {
-        if let Ok(mut g) = self.0.lock() {
+        if let Ok(mut g) = self.path.lock() {
             if *g != path {
                 *g = path;
             }
@@ -122,7 +182,7 @@ impl Monitor {
         let status = Arc::new(Mutex::new(start_server(&opts.settings, &shared)));
         let (tx, ui_rx) = mpsc::sync_channel::<UiInput>(64);
         let crash = CrashNote::default();
-        let done = Arc::new(AtomicBool::new(false));
+        let done = crash.closed.clone();
         let mut recorder = Recorder::new(runs_dir, &opts.version);
         recorder.watch_dropped(dropped);
         {
@@ -212,7 +272,7 @@ fn run(
         shared.set_live(live.to_string());
     };
     let quit = |rec: &mut Recorder| {
-        rec.shut_down(unix_now());
+        rec.shut_down(unix_now(), crash.crashed().map(Crash::message));
         crash.set(None);
         done.store(true, Ordering::SeqCst);
     };

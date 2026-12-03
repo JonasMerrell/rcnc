@@ -62,6 +62,9 @@ pub(crate) enum Picking {
     ToolPhoto(u32),
 }
 
+/// What draws the window this time (main.rs), for the Settings page.
+pub static RENDERER: std::sync::OnceLock<machine::Renderer> = std::sync::OnceLock::new();
+
 pub struct App {
     /// A file dialog open (in its own process, so a crash in it can't take rcnc down) and what it's for.
     picking: Option<(Picking, crate::dialog::Pick)>,
@@ -499,6 +502,7 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        crate::crash::keep_installed();
         fit_to_window(ctx);
         self.snap = self.machine.snapshot();
         if self.snap.time != self.alive.0 {
@@ -612,7 +616,17 @@ impl eframe::App for App {
             });
         }
 
-        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        ctx.request_repaint_after(repaint_every(self.snap.mode));
+    }
+}
+
+/// How often the window redraws by itself: 30 times a second while the machine moves (the DRO and the
+/// line running), 10 otherwise. Input (the mouse, keys) redraws at once whatever this says. Every frame is
+/// work for the graphics driver, and two of its crashes came in the middle of a run.
+fn repaint_every(mode: Mode) -> std::time::Duration {
+    match mode {
+        Mode::Running | Mode::Jog | Mode::Homing | Mode::Probing => std::time::Duration::from_millis(33),
+        _ => std::time::Duration::from_millis(100),
     }
 }
 
