@@ -512,7 +512,7 @@ pub fn state_at(interp: &mut Interpreter, line: usize) -> Result<StartState, Str
                 }
                 Op::FindBores(_) => {
                     in_air = false;
-                    skipped.push(format!("line {n}: Find bores (X/Y are used as they are now; no work rotation)"));
+                    skipped.push(format!("line {n}: Find bores (X/Y and the work rotation saved with them are used as they are now)"));
                 }
                 Op::ProbeZ(_) => {
                     in_air = false;

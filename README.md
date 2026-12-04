@@ -37,7 +37,7 @@ The Program page lists the loaded program's **operations**: each one's name, too
 
 - **From here** starts at an op and runs to the end. **Only** runs that one op, then lifts Z to the top and turns the spindle and coolant off.
 - Before anything moves, a window shows the start-up G-code rcnc wrote for that line. It changes the tool through the usual M6 routine if the wrong one is in. Then it lifts Z with `G53 G0 Z0` and starts the spindle and waits for it to spin up. Then it rapids to the op's first X/Y and comes down to the Z the program travels at. Last, it sets the program's own modes at that line: units, plane, G90/G91, feed mode and F, work offset and Z reference, tool length offset, spindle, coolant and G61/G64.
-- In that window you tick the op, the tool, the work offset and the first move before **Start**. It also lists what isn't run again: Find stock and Find bores before the op are skipped, and the offsets they set are used as they are now, with no work rotation.
+- In that window you tick the op, the tool, the work offset and the first move before **Start**. It also lists what isn't run again: Find stock and Find bores before the op are skipped, and the offsets they set are used as they are now, with the work rotation Find bores saved with them.
 - The buttons are off while running or paused, disconnected, in E-stop, during a tool change, and until the machine is homed.
 
 ## Setup sheets

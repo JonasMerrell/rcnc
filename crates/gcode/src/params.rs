@@ -16,6 +16,9 @@ pub mod num {
     pub const COORD_SYSTEM: u32 = 5220;
     /// G54 X..C offsets; G55 starts 20 higher, and so on.
     pub const G54: u32 = 5221;
+    /// The work rotation of G54 about Z (degrees counter-clockwise, about that system's origin), as LinuxCNC's
+    /// `G10 L2 R`; G55's is 20 higher, and so on. Kept between sessions with the offsets.
+    pub const G54_ROTATION: u32 = 5230;
     /// Stride between coordinate systems.
     pub const COORD_STRIDE: u32 = 20;
     /// Parameters kept between sessions: G28/G30 homes, G92, the active
@@ -59,6 +62,15 @@ impl Params {
             .filter(|(k, v)| num::PERSISTENT.contains(k) && **v != 0.0)
             .map(|(k, v)| (*k, *v))
             .collect()
+    }
+
+    /// The work rotation of coordinate system `index` (0 = G54), degrees counter-clockwise (0: none).
+    pub fn coord_rotation(&self, index: usize) -> f64 {
+        self.get(num::G54_ROTATION + num::COORD_STRIDE * index as u32)
+    }
+
+    pub fn set_coord_rotation(&mut self, index: usize, degrees: f64) {
+        self.set(num::G54_ROTATION + num::COORD_STRIDE * index as u32, degrees)
     }
 
     pub fn set_coord_offset(&mut self, index: usize, values: [f64; 6]) {

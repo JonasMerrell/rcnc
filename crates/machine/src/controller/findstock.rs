@@ -567,7 +567,8 @@ impl Controller {
 
     /// Run `steps` as a routine in place of the program until they end.
     fn run_probe_routine(&mut self, name: &str, steps: Vec<Step>, again: ProbeAgain, safe_z: f64) {
-        // probing again starts from the machine as it is, unturned: it measures afresh
+        // probing again starts from the machine as it is, unturned: it measures afresh (and Find stock's X/Y
+        // from the stock's faces have no turn)
         self.clear_rotation();
         self.sync_position();
         self.probe_again = Some(again);

@@ -104,6 +104,8 @@ pub enum Command {
     SetToolWear { tool: u32, length: Option<f64>, diameter: Option<f64> },
     /// Set the offsets of a work coordinate system (0 = G54 .. 5 = G59).
     SetWorkOffset { system: usize, offset: Axes },
+    /// Drop the active work offset's rotation (Find bores saved it with the offset). Not while a program runs.
+    ClearRotation,
     /// Replace the machine configuration. Reconnects the board so it gets the new settings.
     SetConfig(Box<MachineConfig>),
     /// Run a probing routine. Allowed when idle, or while a program is paused (e.g. at M6).
@@ -178,8 +180,8 @@ pub struct Snapshot {
     pub mode: Mode,
     pub machine: Axes,
     pub work: Axes,
-    /// The work rotation in force (degrees counter-clockwise about the work origin, 0: none): from Find bores
-    /// measuring the part turned, for the rest of that program.
+    /// The active work offset's rotation (degrees counter-clockwise about the work origin, 0: none): from Find
+    /// bores measuring the part turned, saved with the offset until it is measured, set or cleared again.
     pub rotation: f64,
     pub coord_system: usize,
     pub tool: u32,
@@ -793,6 +795,10 @@ impl Controller {
             Command::Stop => self.stop(),
             Command::ZeroAxis(axis) => {
                 if self.is_ready() && axis < AXIS_LETTERS.len() {
+                    if axis < 2 {
+                        // X/Y zeroed by hand: a new setup, the turn Find bores measured no longer belongs to it
+                        self.clear_rotation();
+                    }
                     let line = format!("G10 L20 P0 {}0", AXIS_LETTERS[axis]);
                     if let Err(e) = self.interp.execute_line(&line) {
                         self.info(e.to_string());
@@ -849,7 +855,16 @@ impl Controller {
             Command::SetToolWear { tool, length, diameter } => self.set_tool_wear(tool, length, diameter),
             Command::SetWorkOffset { system, offset } => {
                 if system < 6 && !matches!(self.mode, Mode::Running) {
+                    let before = self.interp.params.coord_offset(system);
                     self.interp.params.set_coord_offset(system, offset);
+                    if before[0] != offset[0] || before[1] != offset[1] {
+                        self.clear_rotation_of(system);
+                    }
+                }
+            }
+            Command::ClearRotation => {
+                if !matches!(self.mode, Mode::Running | Mode::Probing) {
+                    self.clear_rotation();
                 }
             }
             Command::SetConfig(config) => self.set_config(*config),
@@ -1198,11 +1213,17 @@ impl Controller {
     }
 
     /// Set the active work offset so machine position `machine` on `axis` reads `work`.
-    /// Drop the work rotation, saying so if there was one.
+    /// Drop the active work offset's rotation, saying so if there was one.
     pub(crate) fn clear_rotation(&mut self) {
-        if self.interp.rotation() != 0.0 {
-            self.interp.set_rotation(0.0);
-            self.info("Work rotation cleared");
+        self.clear_rotation_of(self.interp.state.coord_system);
+    }
+
+    /// Drop the rotation saved with work offset `cs` (0 = G54), saying so if there was one.
+    pub(crate) fn clear_rotation_of(&mut self, cs: usize) {
+        let was = self.interp.params.coord_rotation(cs);
+        if was != 0.0 {
+            self.interp.params.set_coord_rotation(cs, 0.0);
+            self.info(format!("Work rotation cleared (G{} was turned {was:+.3}°)", 54 + cs));
         }
     }
 
@@ -1213,6 +1234,11 @@ impl Controller {
 
     /// As `set_work_axis`, for work offset `cs` (0 = G54), active or not.
     pub(crate) fn set_work_axis_in(&mut self, cs: usize, axis: usize, machine: f64, work: f64) {
+        if axis < 2 {
+            // X or Y set afresh: the turn saved with this offset belonged to the setup before (Find bores
+            // sets its own turn after the X/Y it sets)
+            self.clear_rotation_of(cs);
+        }
         let mut coord = self.interp.params.coord_offset(cs);
         // G92 and the like ride on top of whichever work offset is active
         let active = self.interp.params.coord_offset(self.interp.state.coord_system);
@@ -1731,6 +1757,12 @@ impl Controller {
     fn begin_program(&mut self) {
         // a wear changed while the last program ran goes in before this one moves
         self.apply_pending_wear();
+        let cs = self.interp.state.coord_system;
+        let turned = self.interp.params.coord_rotation(cs);
+        if turned != 0.0 {
+            // saved with the offset by Find bores (or G10 L2 R): say so, a turn nobody expects cuts in the wrong place
+            self.info(format!("G{} is turned {turned:+.3}° (saved with the work offset): the program's X/Y turn with the part until Find bores measures again, X/Y are set again, or the rotation is cleared", 54 + cs));
+        }
         self.sync_position();
         self.exec = Some(Exec {
             source: Source::Program,
@@ -1817,8 +1849,6 @@ impl Controller {
     /// The machine has stopped after a Stop (or `forced`: it didn't in time).
     fn finish_stop(&mut self, forced: bool) {
         self.drop_motion();
-        // a work rotation belongs to the run that measured it
-        self.clear_rotation();
         // checks made for this run: the vise or the part may be touched before the next
         self.probe_checks = None;
         self.mode = Mode::Idle;
@@ -5024,9 +5054,39 @@ mod tests {
                 assert!((moved - bore_moved).abs() <= 0.005 + 1e-6, "turned {turn}°: axis {a} moved {moved}, the bore {bore_moved}");
             }
             assert!(close(s.work[0], 11.0) && close(s.work[1], 22.0), "{:?}", s.work);
-            // the program's end clears it
+            // it is saved with the work offset: the program's end keeps it, and so do a Stop and another program
             c.handle(Command::CycleStart);
             run_until(&mut c, &clock, 30.0, "the end", |s| s.mode == Mode::Idle);
+            let kept = c.snapshot().rotation;
+            assert!((kept - turn).abs() < 0.01, "{kept} {turn}");
+            assert_eq!(c.interpreter().params.persistent().get(&5230), Some(&kept), "saved with G54");
+            c.handle(Command::Stop);
+            c.handle(Command::Load { name: "next.nc".into(), text: "G4 P0.1\nM30".into() });
+            assert_eq!(c.snapshot().rotation, kept);
+            // the next program says so when it starts
+            c.handle(Command::CycleStart);
+            run_until(&mut c, &clock, 30.0, "the next program's end", |s| s.mode == Mode::Idle);
+            let s = c.snapshot();
+            assert!(s.log.iter().any(|l| l.starts_with("G54 is turned")), "{:?}", s.log);
+            assert_eq!(s.rotation, kept);
+            // editing G54's Z keeps it; setting X or Y drops it, and says so
+            let mut o = s.work_offsets[0];
+            o[2] -= 1.0;
+            c.handle(Command::SetWorkOffset { system: 0, offset: o });
+            assert_eq!(c.snapshot().rotation, kept);
+            o[0] += 1.0;
+            c.handle(Command::SetWorkOffset { system: 0, offset: o });
+            let s = c.snapshot();
+            assert_eq!(s.rotation, 0.0);
+            assert!(s.log.iter().any(|l| l.starts_with("Work rotation cleared (G54 was turned")), "{:?}", s.log);
+            // typed in by hand, cleared by the button's command, and dropped when X is zeroed
+            c.handle(Command::Mdi("G10 L2 P1 R0.07".into()));
+            run_until(&mut c, &clock, 10.0, "the MDI line", |s| s.mode == Mode::Idle && s.rotation == 0.07);
+            c.handle(Command::ClearRotation);
+            assert_eq!(c.snapshot().rotation, 0.0);
+            c.handle(Command::Mdi("G10 L2 P1 R0.07".into()));
+            run_until(&mut c, &clock, 10.0, "the MDI line", |s| s.mode == Mode::Idle && s.rotation == 0.07);
+            c.handle(Command::ZeroAxis(0));
             assert_eq!(c.snapshot().rotation, 0.0);
         }
 

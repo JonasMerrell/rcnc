@@ -665,9 +665,6 @@ pub struct Interpreter {
     g92_suspended: Option<Axes>,
     /// The current block has an F word (G93 needs one on every feed move).
     f_on_line: bool,
-    /// Work rotation in the XY plane, degrees counter-clockwise, about the work origin (G68-style): set from
-    /// a probing routine that measured the part turned (Find bores), for the rest of that program.
-    rotation: f64,
     /// A run from partway through the program, if one was started.
     window: Option<Window>,
 }
@@ -719,47 +716,47 @@ impl Interpreter {
             spindle_reversible: true,
             g92_suspended: None,
             f_on_line: false,
-            rotation: 0.0,
             window: None,
         }
     }
 
-    /// Replace the program, keeping machine state, offsets and tools (not a work rotation: that belonged to
-    /// the program that measured it).
+    /// Replace the program, keeping machine state, offsets (each with its work rotation) and tools.
     pub fn load(&mut self, program: &str) {
         let fresh = Interpreter::new(program);
         self.lines = fresh.lines;
         self.labels = fresh.labels;
-        self.rotation = 0.0;
         self.rewind();
     }
 
-    /// The work rotation, degrees counter-clockwise about the work origin (0: none).
+    /// The work rotation of the active work offset, degrees counter-clockwise about the work origin (0: none).
+    /// It is kept with the offset (parameter 5230 for G54, 5250 for G55, ...), from a probing routine that
+    /// measured the part turned (Find bores) or `G10 L2 Pn R`, until it is set again or cleared: through the
+    /// program's end, a Stop, another program and a restart.
     pub fn rotation(&self) -> f64 {
-        self.rotation
+        self.params.coord_rotation(self.state.coord_system)
     }
 
-    /// Turn the program's XY by `degrees` about the work origin from here on (0 clears it): work X/Y read
-    /// along the part's turned axes. G53 moves and machine coordinates are not turned.
+    /// Turn the active work offset's XY by `degrees` about its origin from here on (0 clears it): work X/Y
+    /// read along the part's turned axes. G53 moves and machine coordinates are not turned.
     pub fn set_rotation(&mut self, degrees: f64) {
-        self.rotation = degrees;
+        self.params.set_coord_rotation(self.state.coord_system, degrees);
     }
 
     /// A vector in work XY turned into machine XY.
     fn turn(&self, v: [f64; 2]) -> [f64; 2] {
-        if self.rotation == 0.0 {
+        if self.rotation() == 0.0 {
             return v;
         }
-        let (s, c) = self.rotation.to_radians().sin_cos();
+        let (s, c) = self.rotation().to_radians().sin_cos();
         [c * v[0] - s * v[1], s * v[0] + c * v[1]]
     }
 
     /// A vector in machine XY turned back into work XY.
     fn unturn(&self, v: [f64; 2]) -> [f64; 2] {
-        if self.rotation == 0.0 {
+        if self.rotation() == 0.0 {
             return v;
         }
-        let (s, c) = self.rotation.to_radians().sin_cos();
+        let (s, c) = self.rotation().to_radians().sin_cos();
         [c * v[0] + s * v[1], -s * v[0] + c * v[1]]
     }
 
@@ -772,12 +769,12 @@ impl Interpreter {
 
     /// Work coordinates of a point in machine coordinates.
     pub fn to_work(&self, machine: &Axes) -> Axes {
-        work_of(&self.program_offset(), self.rotation, machine)
+        work_of(&self.program_offset(), self.rotation(), machine)
     }
 
     /// Machine X/Y for the X/Y words of a move from machine `pos` (absolute or incremental, rotated).
     fn xy_target(&self, wx: Option<f64>, wy: Option<f64>, pos: &Axes) -> [f64; 2] {
-        if self.rotation == 0.0 {
+        if self.rotation() == 0.0 {
             let off = self.program_offset();
             let one = |i: usize, w: Option<f64>| match w {
                 None => pos[i],
@@ -1362,7 +1359,7 @@ impl Interpreter {
                 }
                 920 => {
                     let words = self.axis_words(b);
-                    if self.rotation != 0.0 && (words[0].is_some() || words[1].is_some()) {
+                    if self.rotation() != 0.0 && (words[0].is_some() || words[1].is_some()) {
                         return Err("G92 X/Y can't be set with a work rotation in force".into());
                     }
                     let coord = self.params.coord_offset(self.state.coord_system);
@@ -1471,7 +1468,6 @@ impl Interpreter {
         self.state.cutter_comp = 400;
         self.state.comp_wear = None;
         self.g92_suspended = None;
-        self.rotation = 0.0;
     }
 
     /// Expand a user M-code macro in place. Macros are straight-line G-code
@@ -1577,15 +1573,21 @@ impl Interpreter {
                 }
                 self.tools.insert(tool, entry);
             }
-            2 | 20 if self.rotation != 0.0 && (b.get('X').is_some() || b.get('Y').is_some()) => {
-                return Err("G10 X/Y offsets can't be set with a work rotation in force".into());
-            }
             2 | 20 => {
                 let index = match p as usize {
                     0 => self.state.coord_system,
                     n @ 1..=6 => n - 1,
                     _ => return Err("G10 L2/L20 P must be 0..6".into()),
                 };
+                // R: that work offset's rotation (as LinuxCNC's G10 L2 R); R0 clears it. X/Y can't be set
+                // in a turned system unless the same block sets its rotation.
+                let r = b.get('R');
+                if r.is_none() && self.params.coord_rotation(index) != 0.0 && (b.get('X').is_some() || b.get('Y').is_some()) {
+                    return Err(format!("G10 X/Y offsets can't be set while G{} has a work rotation: clear it first (G10 L2 P{} R0)", 54 + index, index + 1));
+                }
+                if let Some(r) = r {
+                    self.params.set_coord_rotation(index, r);
+                }
                 let words = self.axis_words(b);
                 let mut off = self.params.coord_offset(index);
                 let g92 = self.params.get_axes(num::G92);
@@ -1704,7 +1706,7 @@ impl Interpreter {
             if o0.is_none() && o1.is_none() {
                 return Err("arc needs R or centre offsets".into());
             }
-            if self.rotation != 0.0 && plane != Plane::XY {
+            if self.rotation() != 0.0 && plane != Plane::XY {
                 return Err("arcs outside the XY plane (G18/G19) can't run with a work rotation".into());
             }
             if self.state.arc_absolute {
@@ -2546,12 +2548,39 @@ M30");
         };
         let a = (-0.094f64).to_radians();
         assert!(close(to[0], -44.0 * a.sin()) && close(to[1], 44.0 * a.cos()), "{to:?}");
-        // the program's end clears it, and so does loading another
+        // it is saved with the work offset: the program's end keeps it, and so does loading another
         i.run_to_end(10).unwrap();
-        assert_eq!(i.rotation(), 0.0);
-        i.set_rotation(0.1);
+        assert_eq!(i.rotation(), -0.094);
         i.load("G0 X1");
+        assert_eq!(i.rotation(), -0.094);
+        assert_eq!(i.params.persistent().get(&5230), Some(&-0.094), "kept between sessions with G54");
+    }
+
+    #[test]
+    fn a_work_rotation_belongs_to_its_work_offset() {
+        let mut i = Interpreter::new("M30");
+        i.set_rotation(0.2);
+        // G55 has none of its own; back in G54 it is there again
+        i.execute_line("G55").unwrap();
         assert_eq!(i.rotation(), 0.0);
+        i.execute_line("G10 L20 P0 X0 Y0").unwrap();
+        i.execute_line("G54").unwrap();
+        assert_eq!(i.rotation(), 0.2);
+        // X/Y of a turned offset can't be set by position...
+        let e = i.execute_line("G10 L20 P1 X0").unwrap_err().to_string();
+        assert!(e.contains("G10 L2 P1 R0"), "{e}");
+        // ...Z can, and so can another offset's X/Y
+        i.execute_line("G10 L20 P1 Z0").unwrap();
+        i.execute_line("G10 L2 P2 X5").unwrap();
+        // G10 L2 R sets and clears it (as LinuxCNC), for the offset P names
+        i.execute_line("G10 L2 P2 R-0.05").unwrap();
+        assert_eq!((i.rotation(), i.params.coord_rotation(1)), (0.2, -0.05));
+        i.execute_line("G10 L2 P1 R0").unwrap();
+        assert_eq!(i.rotation(), 0.0);
+        i.execute_line("G10 L20 P1 X0").unwrap();
+        // X/Y and R in one block: the offset is set and the system left turned by R
+        i.execute_line("G10 L2 P1 X10 Y20 R0.1").unwrap();
+        assert_eq!((i.params.coord_offset(0)[0], i.rotation()), (10.0, 0.1));
     }
 
     #[test]
