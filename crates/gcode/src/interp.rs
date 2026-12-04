@@ -286,6 +286,9 @@ pub struct StockRequest {
     /// plate bolted down with one end at the edge of the table or of the travel). Y is found
     /// from both faces as usual.
     pub x_face: Option<f64>,
+    /// `CLEAR=mm`: cross the stock at least this far above its top (bolts or clamps stand on it),
+    /// when that is more than the Find stock setting "Above the top".
+    pub clear: Option<f64>,
 }
 
 /// The comment on a G41/G42 line that makes it wear-only: `G41 D3 (RCNC COMP WEAR)`. The path is already
@@ -359,6 +362,9 @@ pub struct BoresRequest {
     /// Turn the program's X/Y with the part by the angle measured (`ROTATE=1`; on by default when ROT is
     /// given, `ROTATE=0` to only check it).
     pub rotate: bool,
+    /// `CLEAR=mm`: travel between the bores at least this far above `TOP` (bolts or clamps stand
+    /// on the part), when that is more than the Find stock setting "Above the top".
+    pub clear: Option<f64>,
 }
 
 /// `KEY=VALUE` words after a directive's keyword, or None if the comment isn't it.
@@ -439,7 +445,11 @@ impl BoresRequest {
                     Some(v) => v[0] != 0.0,
                     None => take(&words, "ROT", 1, what)?.is_some(),
                 },
+                clear: take(&words, "CLEAR", 1, what)?.map(|v| v[0]),
             };
+            if r.clear.is_some_and(|c| !(c > 0.0)) {
+                return Err("FIND_BORES: CLEAR= (how far above the top to travel) must be above zero".into());
+            }
             if !(r.diameter > 0.0) || (r.a[0] - r.b[0]).hypot(r.a[1] - r.b[1]) < 1.0 {
                 return Err("FIND_BORES needs D above zero and A and B apart".into());
             }
@@ -457,7 +467,7 @@ impl StockRequest {
         if rest.len() < Self::KEYWORD.len() || !rest[..Self::KEYWORD.len()].eq_ignore_ascii_case(Self::KEYWORD) {
             return None;
         }
-        let mut r = StockRequest { size: [0.0; 3], top_centre: [0.0; 3], tolerance: None, depth: None, keep_z: false, jaw: None, jaw_at: None, vise: None, x_face: None };
+        let mut r = StockRequest { size: [0.0; 3], top_centre: [0.0; 3], tolerance: None, depth: None, keep_z: false, jaw: None, jaw_at: None, vise: None, x_face: None, clear: None };
         let (mut jaw_side, mut jaw_z) = (None, None);
         let mut sized = false;
         let nums = |v: &str| -> Result<Vec<f64>, String> {
@@ -483,6 +493,13 @@ impl StockRequest {
                 "JAWX" => nums(v).map(|n| jaw_side = n.first().map(|v| v.signum())),
                 "JAWZ" => nums(v).map(|n| jaw_z = n.first().copied()),
                 "JAWAT" => nums(v).map(|n| r.jaw_at = n.first().copied()),
+                "CLEAR" => nums(v).and_then(|n| match n.first().copied() {
+                    Some(v) if v > 0.0 => {
+                        r.clear = Some(v);
+                        Ok(())
+                    }
+                    _ => Err("FIND_STOCK: CLEAR= (how far above the top to cross the stock) must be above zero".to_string()),
+                }),
                 "VISE" => nums(v).map(|n| r.vise = n.first().map(|v| v.signum()).filter(|v| *v != 0.0)),
                 "XFACE" => nums(v).and_then(|n| match n.first().copied() {
                     Some(v) if v != 0.0 => {
@@ -2599,7 +2616,7 @@ M30");
         let (_, ops) = run("(RCNC FIND_STOCK SIZE=39,20,77 AT=0,0,-1.5 TOL=0.8)\nM30");
         assert_eq!(
             ops[0],
-            Op::FindStock(StockRequest { size: [39.0, 20.0, 77.0], top_centre: [0.0, 0.0, -1.5], tolerance: Some(0.8), depth: None, keep_z: false, jaw: None, jaw_at: None, vise: None, x_face: None })
+            Op::FindStock(StockRequest { size: [39.0, 20.0, 77.0], top_centre: [0.0, 0.0, -1.5], tolerance: Some(0.8), depth: None, keep_z: false, jaw: None, jaw_at: None, vise: None, x_face: None, clear: None })
         );
         assert!(StockRequest::parse("rcnc find_stock size=1,2,3 depth=2").unwrap().is_ok());
         let r = StockRequest::parse("RCNC FIND_STOCK SIZE=25.4,98,12.2 AT=0,0,12.2 JAWX=-1 JAWZ=2.5 JAWAT=-12.5").unwrap().unwrap();
@@ -2611,6 +2628,9 @@ M30");
         let x = StockRequest::parse("RCNC FIND_STOCK SIZE=304.8,203.2,6 AT=0,0,6 KEEPZ=1 XFACE=-1").unwrap().unwrap();
         assert_eq!((x.x_face, x.jaw, x.vise), (Some(-1.0), None, None));
         assert!(StockRequest::parse("RCNC FIND_STOCK SIZE=1,2,3 XFACE=0").unwrap().is_err());
+        assert_eq!(StockRequest::parse("RCNC FIND_STOCK SIZE=1,2,3 CLEAR=12.6").unwrap().unwrap().clear, Some(12.6));
+        assert_eq!(x.clear, None);
+        assert!(StockRequest::parse("RCNC FIND_STOCK SIZE=1,2,3 CLEAR=0").unwrap().is_err());
         assert!(StockRequest::parse("RCNC FIND_STOCK SIZE=1,2,3 XFACE=1 VISE=1").unwrap().is_err());
         assert!(StockRequest::parse("RCNC FIND_STOCK SIZE=1,2,3 XFACE=-1 JAWX=-1 JAWZ=2").unwrap().is_err());
         assert!(StockRequest::parse("RCNC FIND_STOCK SIZE=1,2").unwrap().is_err());
@@ -2627,6 +2647,9 @@ M30");
         assert_eq!((b.a, b.b, b.diameter, b.top, b.depth, b.tolerance, b.rotation), ([-10.0, 28.0], [11.0, -22.0], 8.0, -3.0, 3.0, 0.1, 0.2));
         assert!(ZRequest::parse("RCNC PROBE_Z Z=1").unwrap().is_err());
         assert!(BoresRequest::parse("RCNC FIND_BORES A=0,0 B=0,0 D=8 TOP=0").unwrap().is_err());
+        assert_eq!(b.clear, None);
+        assert_eq!(BoresRequest::parse("RCNC FIND_BORES A=0,0 B=9,0 D=8 TOP=0 CLEAR=12.6").unwrap().unwrap().clear, Some(12.6));
+        assert!(BoresRequest::parse("RCNC FIND_BORES A=0,0 B=9,0 D=8 TOP=0 CLEAR=-1").unwrap().is_err());
         assert!(ZRequest::parse("RCNC PROBE_ZED AT=0,0 Z=0").is_none());
     }
 

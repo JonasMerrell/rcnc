@@ -150,6 +150,9 @@ The planning rules that follow:
   `(RCNC FIND_STOCK SIZE=x,y,z AT=x,y,z TOL=… DEPTH=… KEEPZ=1)`.
   - Find stock touches the top and both sides at DEPTH below the top. DEPTH must be within what the stylus
     can reach: 10 mm, not 20.
+  - Bolts or clamps standing on the stock: add `CLEAR=mm` (to `FIND_STOCK` and `FIND_BORES`), the height
+    above the top to cross at: the tallest thing on the stock plus 3 mm. Without it the probe crosses only
+    5 mm above the top (the Find stock setting "Above the top") and runs into them.
   - `JAWX=-1 JAWZ=` takes X from the fixed jaw, but only when the stock is shorter than the jaws.
   - `XFACE=-1` (or `1`) takes X from that one face of the stock and the job's X size; the other X face is not touched
     and the X size is not checked. For a plate with one end at the edge of the table or of the travel.

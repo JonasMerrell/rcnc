@@ -4593,6 +4593,29 @@ mod tests {
         assert!(s.log.iter().all(|l| !l.contains("more than")), "{:?}", s.log);
     }
 
+    /// CLEAR=14: bolts stand on the stock, so once the top is found every move across it is at
+    /// least 14 above the top (machine Z114), not the setting's 5.
+    #[test]
+    fn find_stock_crosses_the_stock_at_the_programs_clear_height() {
+        for (clear, lowest) in [("", 105.0), (" CLEAR=14", 114.0)] {
+            let (mut c, clock) = find_stock_setup(&format!("T99 M6\n(RCNC FIND_STOCK SIZE=60,60,70 AT=0,0,0 TOL=0.5{clear})\nG0 Z20\nM30"));
+            locate(&mut c, &clock, 0.0, 0.0);
+            c.handle(Command::FindStockContinue);
+            let low = std::cell::Cell::new(f64::MAX);
+            run_until(&mut c, &clock, 300.0, "the end of Find stock", |s| {
+                // over the stock (100..160), away from the middle it was tapped at, after the top was found
+                let m = s.machine;
+                let off_middle = (m[0] - 130.0).abs() > 1.0 || (m[1] - 130.0).abs() > 1.0;
+                if off_middle && (101.0..159.0).contains(&m[0]) && (101.0..159.0).contains(&m[1]) && s.log.iter().any(|l| l.contains("Find stock: top at machine Z")) {
+                    low.set(low.get().min(m[2]));
+                }
+                s.find_stock.is_none()
+            });
+            assert!(close(low.get(), lowest), "crossed the stock at machine Z{} with '{clear}', expected Z{lowest}", low.get());
+            assert!(c.snapshot().log.iter().any(|l| l.starts_with("Stock found: X 60.000 × Y 60.000")), "{:?}", c.snapshot().log);
+        }
+    }
+
     /// Find stock in a program that touches nothing (the probe jogged off the stock) holds the
     /// program instead of an alarm; Probe again starts the wizard over.
     #[test]
