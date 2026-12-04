@@ -175,10 +175,15 @@ The planning rules that follow:
   - **Rotation:** Find bores reports the part's turn but rcnc so far only shifts X/Y. The gauge sat -0.094 deg
     (about 0.16 mm per 100 mm, probably the vise's squareness to Y), which put about 0.07 mm of step at the
     ends of the walls. rcnc PR 18 (work-rotation) compensates it: after Find bores the program's X/Y turn
-    with the part about the work origin for the rest of that program (`ROTATE=1`, the default when `ROT=` is
+    with the part about the work origin (`ROTATE=1`, the default when `ROT=` is
     given; `ROTATE=0` only checks). `ROT=` stays the most allowed. It shows as "Rotated x°" beside G54, is
-    logged as "rotation applied", goes in the cut log, and clears at M30, Stop, a new program or new probing.
-    G53 moves are never turned; G92 / G10 L20 X/Y are refused while turned. Until PR 18 is built on the mill
+    logged as "rotation applied" and goes in the cut log.
+    The turn is **saved with the work offset** (parameter 5230 for G54, 5250 for G55, ..., as LinuxCNC's
+    `G10 L2 R`): it stays through M30, a Stop, another program and a restart of rcnc, so an add-on or restart
+    program without Find bores cuts where the first one did. Each program says "G54 is turned x°" when it
+    starts. It goes when Find stock or Find bores probe again, when that offset's X or Y is set again (zeroed,
+    edited in the table), with the ✕ beside "Rotated x°", or with `G10 L2 P1 R0`; `G10 L2 P1 R0.05` sets one.
+    G53 moves are never turned; G92 X/Y and G10 X/Y are refused while turned (clear it first). Until PR 18 is built on the mill
     PC, expect that error on anything op 2 cuts that must meet op 1.
   - The probe reads bores about 0.05 mm large (8.045 / 8.055 for 8.000): uncalibrated trigger travel, not the
     bore. Don't use probed diameters as measurements yet.
