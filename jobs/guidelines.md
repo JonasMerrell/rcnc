@@ -360,6 +360,8 @@ The planning rules that follow:
 3. Each program runs to the end in the rcnc simulator:
    - `RCNC_JOB=file.nc cargo test --release -p cnc-machine runs_a_job_file -- --ignored`;
    - with `RCNC_STOCK`/`RCNC_BORES` set as the job needs.
+   - a plate bolted to the bed (`Z_REFERENCE Table`): `RCNC_ON_TABLE=10`; a side that keeps the work zero of
+     the one before (Find bores only): `RCNC_G54=0,0`; a long program: `RCNC_MAX_S`.
    This catches probing, tool change and soft-limit problems.
 4. The program header lists every tool with its stick-out. The setup sheet (`export_setup_sheet`) is beside
    the program (`<name>.html`).

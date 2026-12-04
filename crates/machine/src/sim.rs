@@ -86,6 +86,10 @@ pub struct SimWorld {
     /// step away from `lean_about` (a vise that isn't trammed square).
     pub lean: f64,
     pub lean_about: i64,
+    /// The tool setter as a pad standing on a lower table: its X and Y ranges, and the table's Z, physical
+    /// steps. Inside the pad the probe trips at `probe_z` as ever, anywhere else only down at the table.
+    /// `None`: the whole table is at `probe_z` (stock stands at the setter's height).
+    pub setter_pad: Option<([i64; 2], [i64; 2], i64)>,
 }
 
 pub struct Simulator {
@@ -156,6 +160,17 @@ impl Simulator {
         self.world.block = Some((span(0, x), span(1, y), w.probe_z + (h * c.axes[2].steps_per_unit) as i64));
     }
 
+    /// Put an `x` by `y` mm plate, `h` mm thick, on a table `below` mm under the setter's top, in the middle
+    /// of the X/Y travel (stock bolted to the bed). The setter becomes a pad `pad` mm square at `setter`
+    /// (physical mm from the low ends of X and Y): put it clear of the plate.
+    pub fn add_stock_on_table(&mut self, c: &MachineConfig, x: f64, y: f64, h: f64, below: f64, setter: [f64; 2], pad: f64) {
+        let st = |axis: usize, mm: f64| (mm * c.axes[axis].steps_per_unit) as i64;
+        let table = self.world.probe_z - st(2, below);
+        self.world.setter_pad = Some(([st(0, setter[0] - pad / 2.0), st(0, setter[0] + pad / 2.0)], [st(1, setter[1] - pad / 2.0), st(1, setter[1] + pad / 2.0)], table));
+        let span = |axis: usize, size: f64| [self.world.travel[axis] / 2 - st(axis, size / 2.0), self.world.travel[axis] / 2 + st(axis, size / 2.0)];
+        self.world.block = Some((span(0, x), span(1, y), table + st(2, h)));
+    }
+
     /// A Ø`d` bore through the block at `x`, `y` mm from its middle; `chip`: with a 0.6 mm chip on its
     /// +X wall that two touches knock off. Call after `add_stock`.
     pub fn add_bore(&mut self, c: &MachineConfig, x: f64, y: f64, d: f64, chip: bool) {
@@ -180,6 +195,7 @@ impl Simulator {
             chips: Vec::new(),
             lean: 0.0,
             lean_about: 0,
+            setter_pad: None,
         };
         let physical = [36_000, 26_000, 30_000, 0, 0, 0];
         let last_time = clock.now();
@@ -220,7 +236,11 @@ impl Simulator {
                     inside(([x[0] + shift, x[1] + shift], y, top))
                 })
                 || self.world.chips.iter().any(|(b, _)| inside(*b));
-            return self.probe_override || p[2] <= self.world.probe_z || in_block;
+            let floor = match self.world.setter_pad {
+                Some((x, y, table)) if !((x[0]..=x[1]).contains(&p[0]) && (y[0]..=y[1]).contains(&p[1])) => table,
+                _ => self.world.probe_z,
+            };
+            return self.probe_override || p[2] <= floor || in_block;
         }
         if Some(*input) == c.estop {
             return self.estop_pressed;
