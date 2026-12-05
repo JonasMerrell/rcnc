@@ -14,6 +14,8 @@ pub struct SavedState {
     pub tools: BTreeMap<u32, Tool>,
     /// Persistent parameters by number (see `gcode::params::num::PERSISTENT`).
     pub params: BTreeMap<u32, f64>,
+    /// The tool rack: what is in the spindle and which pockets are full.
+    pub atc: crate::atc::AtcState,
 }
 
 /// Where the app keeps its files: `%APPDATA%\rcnc` on Windows,

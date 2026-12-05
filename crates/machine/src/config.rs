@@ -114,6 +114,8 @@ pub struct MachineConfig {
     pub monitor: MonitorSettings,
     /// What draws rcnc's window (applies the next time rcnc starts).
     pub renderer: Renderer,
+    /// Automatic tool change with a nut-spinner rack.
+    pub atc: crate::atc::AtcSettings,
 }
 
 /// What draws rcnc's window. The mill PC's Intel OpenGL driver crashed rcnc mid-cut (2026-12-03), so on
@@ -410,6 +412,7 @@ impl MachineConfig {
             wash_down: Default::default(),
             monitor: Default::default(),
             renderer: Renderer::Auto,
+            atc: Default::default(),
         }
     }
 
@@ -580,6 +583,7 @@ impl MachineConfig {
             let st = &p.setter;
             inside("tool setter", [st.x, st.y, st.travel_z.min(self.axes[2].soft_max)])?;
         }
+        self.atc.validate(self)?;
         Ok(())
     }
 

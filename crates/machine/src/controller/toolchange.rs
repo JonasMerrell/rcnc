@@ -32,6 +32,22 @@ pub enum ToolChangeStage {
     Mismatch,
     /// Going back to where the tool change started.
     Returning,
+    /// Tool rack: putting the old tool into its pocket (reverse spin).
+    DroppingOff,
+    /// Tool rack: checking on the tool setter that the spindle is empty.
+    Checking,
+    /// Tool rack: threading the new tool's nut on and tightening it.
+    PickingUp,
+}
+
+/// A change made by the tool rack, for the UI.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AutoChangeView {
+    /// The tool put away, and the one fetched.
+    pub drop: Option<u32>,
+    pub pick: Option<u32>,
+    /// Drop-offs tried so far.
+    pub attempt: u32,
 }
 
 /// What the UI shows while a tool change runs.
@@ -51,6 +67,8 @@ pub struct ToolChangeView {
     /// Loading the touch probe: the checks its probing cycles need, all made here, so those
     /// cycles run straight on after the change. Continue waits until they're all done.
     pub checks: Option<ProbeChecksView>,
+    /// The tool rack is making this change by itself.
+    pub auto: Option<AutoChangeView>,
 }
 
 /// The touch probe's checks at its tool change.
@@ -93,10 +111,10 @@ pub(crate) struct ProbeChecks {
 
 pub(super) struct ToolChange {
     pub view: ToolChangeView,
-    start: Axes,
+    pub(super) start: Axes,
     /// Program Z offset when the change started, to keep the tip's work height on the way back.
-    z_offset: f64,
-    outputs: Outputs,
+    pub(super) z_offset: f64,
+    pub(super) outputs: Outputs,
 }
 
 impl Controller {
@@ -186,6 +204,7 @@ impl Controller {
                 problem: None,
                 measured_stickout: None,
                 checks,
+                auto: None,
             },
             start,
             z_offset: self.interp.program_offset()[2],
@@ -201,7 +220,7 @@ impl Controller {
         self.routine_step();
     }
 
-    fn stage(&mut self, stage: ToolChangeStage) {
+    pub(super) fn stage(&mut self, stage: ToolChangeStage) {
         if let Some(t) = &mut self.tool_change {
             t.view.stage = stage;
         }
@@ -263,7 +282,7 @@ impl Controller {
         }
     }
 
-    fn tool_change_return(&mut self) -> Result<Vec<Step>, String> {
+    pub(super) fn tool_change_return(&mut self) -> Result<Vec<Step>, String> {
         let Some(t) = &self.tool_change else { return Ok(vec![]) };
         let (start, z_offset, outputs) = (t.start, t.z_offset, t.outputs.clone());
         let view = t.view.clone();
@@ -272,7 +291,17 @@ impl Controller {
             self.probe_runout = None;
         }
         self.loaded_tool = view.to;
-        self.info(format!("Tool {} loaded", view.to));
+        if view.auto.is_none() {
+            // changed by hand: the new tool is in the spindle, not in a pocket
+            self.atc.spindle_tool = view.to;
+            self.atc.spindle_empty = false;
+            self.atc.in_pocket.remove(&view.to);
+        }
+        if view.to == 0 {
+            self.info("The spindle is empty");
+        } else {
+            self.info(format!("Tool {} loaded", view.to));
+        }
         // the probe's checks, for its probing cycles up to the next tool change
         self.probe_checks = view.checks.as_ref().map(|k| ProbeChecks { vise: k.vise == Some(true), bore_stops: k.bore_stops.clone() });
         // The program carries on expecting the spindle as it was, whether or
@@ -329,9 +358,7 @@ impl Controller {
 
     /// The tool change routine ended; let the program carry on, or stop it.
     pub(super) fn end_tool_change(&mut self, result: &Result<(), String>) {
-        if self.tool_change.take().is_none() {
-            return;
-        }
+        let Some(change) = self.tool_change.take() else { return };
         // however it ended (a failed touch on the setter too): no coolant
         self.outputs.flood = false;
         self.outputs.mist = false;
@@ -342,7 +369,10 @@ impl Controller {
                 }
             }
             // Don't carry on cutting with an unmeasured tool or from the wrong place.
-            Err(e) => self.raise(format!("Tool change failed: {e}")),
+            Err(e) => {
+                let e = self.atc_failure_text(&change.view, e);
+                self.raise(format!("Tool change failed: {e}"))
+            }
         }
     }
 }
@@ -355,7 +385,7 @@ impl Controller {
 /// coolant on (`setter_coolant`) to wash chips off it; the coolant goes off at
 /// the touch, then the setter drains for `setter_drain` s before the slow
 /// touches. A touch probe's passes are all dry.
-fn measure_steps(c: &Controller) -> Vec<Step> {
+pub(super) fn measure_steps(c: &Controller) -> Vec<Step> {
     let s = c.config.probing.clone();
     let tool = c.tool_change.as_ref().map_or(c.loaded_tool, |t| t.view.to);
     let tc = &c.config.tool_change;

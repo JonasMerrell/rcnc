@@ -96,22 +96,52 @@ impl App {
 
         let order = |s: ToolChangeStage| match s {
             ToolChangeStage::Moving => 0,
-            ToolChangeStage::Loading => 1,
+            ToolChangeStage::Loading | ToolChangeStage::DroppingOff | ToolChangeStage::Checking | ToolChangeStage::PickingUp => 1,
             ToolChangeStage::Measuring | ToolChangeStage::Mismatch => 2,
             ToolChangeStage::Returning => 3,
         };
         let now = order(tc.stage);
         let measure_now = if loading { measure } else { tc.measure };
-        let mut steps = vec![
-            (0, "Stop the spindle, raise Z, move the bed back".to_string(), true),
-            (1, format!("Load T{}", tc.to), true),
-            (2, "Measure it twice on the tool setter".to_string(), measure_now),
-        ];
-        if tc.return_to_start {
-            steps.push((3, "Go back and carry on with the program".to_string(), true));
+        // each row: where it stands against the step being done now, its text, whether it happens
+        let mut rows: Vec<(std::cmp::Ordering, String, bool)> = Vec::new();
+        match &tc.auto {
+            // the tool rack does it: its own steps, in the order they happen
+            Some(auto) => {
+                let at = match tc.stage {
+                    ToolChangeStage::Moving => 0,
+                    ToolChangeStage::DroppingOff => 1,
+                    ToolChangeStage::Checking => 2,
+                    ToolChangeStage::PickingUp | ToolChangeStage::Loading => 3,
+                    ToolChangeStage::Measuring | ToolChangeStage::Mismatch => 4,
+                    ToolChangeStage::Returning => 5,
+                };
+                let mut row = |i: i32, text: String, on: bool| rows.push((i.cmp(&at), text, on));
+                row(0, "Stop the spindle, raise Z, go to the rack".to_string(), true);
+                if let Some(t) = auto.drop {
+                    let again = if auto.attempt > 1 { format!(" (try {})", auto.attempt) } else { String::new() };
+                    row(1, format!("Put T{t} into its pocket: reverse spin{again}"), true);
+                    row(2, "Check on the tool setter that the spindle is empty".to_string(), self.snap.config.atc.verify_dropoff);
+                }
+                if let Some(t) = auto.pick {
+                    row(3, format!("Thread T{t}'s nut on and tap it tight"), true);
+                    row(4, "Measure it twice on the tool setter".to_string(), measure_now);
+                }
+                if tc.return_to_start {
+                    row(5, "Go back and carry on with the program".to_string(), true);
+                }
+            }
+            None => {
+                let mut row = |i: i32, text: String, on: bool| rows.push((i.cmp(&now), text, on));
+                row(0, "Stop the spindle, raise Z, move the bed back".to_string(), true);
+                row(1, format!("Load T{}", tc.to), true);
+                row(2, "Measure it twice on the tool setter".to_string(), measure_now);
+                if tc.return_to_start {
+                    row(3, "Go back and carry on with the program".to_string(), true);
+                }
+            }
         }
-        for (i, text, on) in steps {
-            step_row(ui, &text, i.cmp(&now), on);
+        for (when, text, on) in rows {
+            step_row(ui, &text, when, on);
         }
         ui.add_space(16.0);
 
@@ -164,8 +194,12 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(28.0));
                     let text = match tc.stage {
+                        ToolChangeStage::Moving if tc.auto.is_some() => "Raising Z and going to the tool rack…",
                         ToolChangeStage::Moving => "Raising Z and moving the bed back…",
                         ToolChangeStage::Measuring => "Measuring the tool…",
+                        ToolChangeStage::DroppingOff => "Putting the old tool into its pocket…",
+                        ToolChangeStage::Checking => "Checking the spindle is empty…",
+                        ToolChangeStage::PickingUp => "Picking up the new tool…",
                         _ => "Going back…",
                     };
                     ui.label(RichText::new(text).size(24.0));

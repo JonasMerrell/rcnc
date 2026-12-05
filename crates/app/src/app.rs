@@ -18,6 +18,7 @@ mod findstock;
 mod inputs;
 mod ops;
 mod pages;
+mod rack;
 mod remote;
 mod shims;
 mod toolchange;
@@ -515,6 +516,10 @@ impl eframe::App for App {
         self.remote.poll(program.as_deref(), &self.vfd, &self.machine);
         self.ears.vfd_rpm = self.vfd.rpm();
         self.ears.poll(&self.snap, program.as_deref(), &self.machine);
+        // the tool rack's speed check listens through the transducer
+        if self.snap.config.atc.enabled && self.snap.config.atc.heard_rpm_check && self.snap.tool_change.as_ref().is_some_and(|t| t.auto.is_some()) {
+            self.machine.send(Command::SpindleHeard(self.ears.speed().map(|s| s.rpm)));
+        }
         if self.ears.listening() || self.vfd.connected() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -734,6 +739,13 @@ impl App {
             (k, v.to_bits()).hash(&mut h);
         }
         (s.coord_system, s.tool, s.tool_length_offset.to_bits(), s.macros.len()).hash(&mut h);
+        // the tool rack: its pockets and what is where change how the tool changes are drawn
+        if s.config.atc.enabled {
+            (s.loaded_tool, s.atc.spindle_empty, s.atc.in_pocket.iter().copied().collect::<Vec<_>>()).hash(&mut h);
+            for p in &s.config.atc.pockets {
+                (p.tool, p.x.to_bits(), p.y.to_bits(), p.seat_z.to_bits()).hash(&mut h);
+            }
+        }
         h.finish()
     }
 

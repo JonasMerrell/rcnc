@@ -21,6 +21,7 @@ mod calibrate;
 mod probecal;
 mod findstock;
 mod hometest;
+mod atc;
 mod toolchange;
 mod vise;
 mod wash;
@@ -29,7 +30,7 @@ pub use calibrate::{CalibrateStage, CalibrateView};
 pub use hometest::{stats as home_test_stats, HomeTestView};
 pub use probecal::{ProbeCalShape, ProbeCalStage, ProbeCalTarget, ProbeCalView};
 pub use findstock::{FindStockStage, FindStockView, ProbeRetryView, StockFound, STOCK_REFERENCE};
-pub use toolchange::{ProbeChecksView, ToolChangeStage, ToolChangeView};
+pub use toolchange::{AutoChangeView, ProbeChecksView, ToolChangeStage, ToolChangeView};
 pub use vise::{FindViseStage, FindViseView};
 
 /// Segments kept queued on the board while streaming (240 ms at 4 ms).
@@ -161,6 +162,12 @@ pub enum Command {
     /// Find stock with a saved vise location (`VISE=`), before Continue: move the probe over where
     /// the stock should be, against the fixed jaw.
     FindStockOverStock,
+    /// Tool rack: say what is in the spindle (`tool` 0 with `empty`: nothing; 0 without: not known).
+    AtcSetSpindle { tool: u32, empty: bool },
+    /// Tool rack: say whether a tool is in its pocket.
+    AtcSetPocket { tool: u32, full: bool },
+    /// The spindle speed the transducer hears now (None: not heard), for the tool rack's checks.
+    SpindleHeard(Option<f64>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,6 +275,8 @@ pub struct Snapshot {
     pub params: BTreeMap<u32, f64>,
     /// The spindle can run in reverse (M4, G84).
     pub spindle_reversible: bool,
+    /// The tool rack: what is in the spindle and which pockets are full.
+    pub atc: crate::atc::AtcState,
     /// Controller clock when this snapshot was taken; it stops moving if the
     /// controller thread dies.
     pub time: f64,
@@ -420,6 +429,10 @@ pub struct Controller {
     path_blend: Option<bool>,
     /// The tool in the spindle, as far as the controller knows (0: unknown).
     loaded_tool: u32,
+    /// The tool rack's state, kept between runs.
+    pub(crate) atc: crate::atc::AtcState,
+    /// The spindle speed last heard by the transducer and when (controller clock).
+    pub(crate) heard_rpm: Option<(f64, f64)>,
     /// Status polls that failed in a row.
     poll_failures: u32,
     /// A Stop is decelerating; abort at this time if it hasn't stopped by then.
@@ -443,6 +456,8 @@ enum RoutineMove {
     Guarded(usize),
     Free,
     Probe(usize, bool),
+    /// A probe that may end without a touch (see `Step::Seek`).
+    Seek(usize),
 }
 
 impl Controller {
@@ -503,6 +518,8 @@ impl Controller {
             path_blend: None,
             z_top: None,
             loaded_tool: 0,
+            atc: Default::default(),
+            heard_rpm: None,
             poll_failures: 0,
             stopping: None,
             jog_alive: 0.0,
@@ -533,6 +550,13 @@ impl Controller {
                 }
                 self.interp.state.coord_system =
                     (self.interp.params.get(num::COORD_SYSTEM) as usize).clamp(1, 6) - 1;
+                // The rack remembers what was in the spindle: without it every restart would
+                // need the first change made by hand.
+                self.atc = state.atc.clone();
+                if self.config.atc.enabled && self.atc.spindle_tool != 0 {
+                    self.loaded_tool = self.atc.spindle_tool;
+                    self.info(format!("Tool rack: T{} was in the spindle when rcnc last ran; correct it on the Tools page if that has changed", self.loaded_tool));
+                }
             }
             Ok(None) => {
                 // A new tool table starts with the touch probe in it.
@@ -590,6 +614,7 @@ impl Controller {
         SavedState {
             tools: self.interp.tools.clone(),
             params: self.interp.params.persistent(),
+            atc: self.atc.clone(),
         }
     }
 
@@ -896,6 +921,9 @@ impl Controller {
             Command::FindVise => self.start_find_vise(),
             Command::FindViseContinue => self.find_vise_continue(),
             Command::WashDown => self.start_wash_down(None),
+            Command::AtcSetSpindle { tool, empty } => self.atc_set_spindle(tool, empty),
+            Command::AtcSetPocket { tool, full } => self.atc_set_pocket(tool, full),
+            Command::SpindleHeard(rpm) => self.heard_rpm = rpm.map(|r| (r, self.clock.now())),
             Command::FindStockOverStock => self.find_stock_over_stock(),
             Command::SetAirCut(lift) => {
                 if !self.is_ready() {
@@ -1008,6 +1036,11 @@ impl Controller {
                         routine.hits.push(pos[axis]);
                     }
                 }
+                RoutineMove::Seek(axis) => {
+                    if let Some(routine) = &mut self.routine {
+                        routine.hits.push(if probe_hit { pos[axis] } else { f64::NAN });
+                    }
+                }
                 _ => {}
             }
         }
@@ -1056,6 +1089,33 @@ impl Controller {
                     }
                     return;
                 }
+                Step::Seek { axis, by, feed } => {
+                    let mut p = pos;
+                    p[axis] += by;
+                    if let Some(violation) = self.config.soft_limit_violation(&p) {
+                        return self.end_routine(Err(format!("probe move outside {} soft limit", AXIS_LETTERS[violation])));
+                    }
+                    match self.routine_axis_move(axis, pos[axis] + by, feed, true) {
+                        Ok(()) => self.routine_move = Some((RoutineMove::Seek(axis), pos[axis] + by)),
+                        Err(e) => return self.end_routine(Err(e)),
+                    }
+                    return;
+                }
+                Step::FeedTo { axis, to, feed } => {
+                    if (to - pos[axis]).abs() < 1e-6 {
+                        continue;
+                    }
+                    let mut p = pos;
+                    p[axis] = to;
+                    if let Some(violation) = self.config.soft_limit_violation(&p) {
+                        return self.end_routine(Err(format!("move outside {} soft limit", AXIS_LETTERS[violation])));
+                    }
+                    match self.routine_axis_move_at(axis, to, feed, false, 1.0) {
+                        Ok(()) => self.routine_move = Some((RoutineMove::Free, to)),
+                        Err(e) => return self.end_routine(Err(e)),
+                    }
+                    return;
+                }
             };
             if (to - pos[axis]).abs() < 1e-6 {
                 continue;
@@ -1086,6 +1146,11 @@ impl Controller {
     }
 
     fn routine_axis_move(&mut self, axis: usize, to: f64, feed: f64, stop_on_probe: bool) -> Result<(), String> {
+        self.routine_axis_move_at(axis, to, feed, stop_on_probe, self.axis_override())
+    }
+
+    /// `scale`: the share of `feed` to move at (the feed override, or 1 for a move that must keep its feed).
+    fn routine_axis_move_at(&mut self, axis: usize, to: f64, feed: f64, stop_on_probe: bool, scale: f64) -> Result<(), String> {
         // Lifts and returns (tool change, probing) go no higher than the top of Z.
         let to = match self.z_ceiling() {
             Some(top) if axis == 2 && to > top => top,
@@ -1102,7 +1167,7 @@ impl Controller {
             axis,
             positive: to > from,
             steps: ((to - from).abs() * spu).round() as u32,
-            velocity: (feed / 60.0 * self.axis_override()).min(a.max_velocity) * spu,
+            velocity: (feed / 60.0 * scale).min(a.max_velocity) * spu,
             acceleration: a.acceleration * spu,
             stop_on: stop_on_probe.then_some((probe, true)),
         };
@@ -1737,7 +1802,7 @@ impl Controller {
                 // a tool change, a probing routine or a G53 move goes to places in machine coordinates:
                 // refuse before the first cut rather than stop halfway
                 let unhomed: Vec<String> = (0..3).filter(|&a| self.config.axes[a].enabled && !self.homed[a]).map(|a| AXIS_LETTERS[a].to_string()).collect();
-                if let (false, Some((line, why))) = (unhomed.is_empty(), self.interp.needs_homing(self.config.tool_change.guided || self.config.tool_change_touch_off)) {
+                if let (false, Some((line, why))) = (unhomed.is_empty(), self.interp.needs_homing(self.config.tool_change.guided || self.config.tool_change_touch_off || self.config.atc.enabled)) {
                     return self.info(format!(
                         "Home the machine first (Ref All Home): {} not homed, and the program has {why} (line {line}), which goes to machine positions",
                         unhomed.join(", ")
@@ -1746,6 +1811,23 @@ impl Controller {
                 if self.interp.pc() == 0 {
                     self.path_blend = None;
                     self.probe_checks = None;
+                    // the tool rack: say which changes it makes and which are by hand, and don't
+                    // start a program one of whose changes it would have to refuse
+                    if self.config.atc.enabled {
+                        let changes = crate::atc::tool_changes(&self.program);
+                        match crate::atc::check_program(&self.config.atc, &self.atc, self.loaded_tool, &changes) {
+                            Err(e) => return self.info(format!("Not started: {e}")),
+                            Ok((auto, hand)) if auto > 0 || !hand.is_empty() => {
+                                let by_hand = hand.iter().map(|(line, tool, _)| format!("T{tool} (line {})", line + 1)).collect::<Vec<_>>().join(", ");
+                                self.info(format!(
+                                    "Tool rack: {auto} tool change{} by the rack{}",
+                                    if auto == 1 { "" } else { "s" },
+                                    if by_hand.is_empty() { String::new() } else { format!("; by hand: {by_hand}") }
+                                ));
+                            }
+                            Ok(_) => {}
+                        }
+                    }
                 }
                 self.begin_program();
             }
@@ -2245,6 +2327,19 @@ impl Controller {
                 }
                 Wait::None
             }
+            // with the rack on; without it, the arms below decide as they always did
+            Op::ToolChange { tool } if self.config.atc.enabled && tool != 0 && tool == self.loaded_tool => {
+                self.info(format!("T{tool} is already loaded"));
+                // not measured again: a wear changed since its touch-off goes in now, at rest
+                self.apply_pending_wear();
+                Wait::None
+            }
+            Op::ToolChange { tool } if self.atc_takes(tool) => {
+                // the tool rack changes it, or says why not
+                let program = matches!(&self.exec, Some(Exec { source: Source::Program, .. }));
+                self.start_atc_change(tool, program.then_some(line));
+                return;
+            }
             Op::ToolChange { tool } if self.config.guided_tool_change() => {
                 if tool == self.loaded_tool {
                     self.info(format!("T{tool} is already loaded"));
@@ -2527,6 +2622,7 @@ impl Controller {
             macros: self.macros.clone(),
             params: self.interp.params.persistent(),
             spindle_reversible: self.config.spindle_reversible,
+            atc: self.atc.clone(),
             time: self.clock.now(),
             stopping: self.stopping.is_some(),
         }

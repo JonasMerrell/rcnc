@@ -44,11 +44,11 @@ pub(super) struct SettingsDraft {
     pub probe_tools: Option<String>,
 }
 
-fn num(ui: &mut egui::Ui, v: &mut f64, speed: f64, suffix: &str) -> bool {
+pub(super) fn num(ui: &mut egui::Ui, v: &mut f64, speed: f64, suffix: &str) -> bool {
     ui.add(DragValue::new(v).speed(speed).max_decimals(4).suffix(suffix)).changed()
 }
 
-fn labelled(ui: &mut egui::Ui, label: &str, v: &mut f64, speed: f64, suffix: &str) -> bool {
+pub(super) fn labelled(ui: &mut egui::Ui, label: &str, v: &mut f64, speed: f64, suffix: &str) -> bool {
     ui.label(RichText::new(label).color(MUTED));
     let changed = num(ui, v, speed, suffix);
     ui.end_row();
@@ -198,6 +198,8 @@ impl App {
             }
             ui.add_space(12.0);
             self.tool_change_settings(ui);
+            ui.add_space(12.0);
+            self.tool_rack_settings(ui);
             ui.add_space(12.0);
             self.wash_down_settings(ui);
         });
@@ -730,7 +732,14 @@ impl App {
         }
     }
 
+    /// The whole page scrolls. The sections above "Machine settings" (listening, spindle drive,
+    /// remote monitor) used to sit outside the scroll area: once they were taller than the window
+    /// the machine settings below them had no room left and could not be scrolled to.
     pub(super) fn settings_page(&mut self, ui: &mut egui::Ui) {
+        ScrollArea::vertical().id_salt("settings-page").auto_shrink([false, false]).show(ui, |ui| self.settings_page_body(ui));
+    }
+
+    fn settings_page_body(&mut self, ui: &mut egui::Ui) {
         self.ears.settings_ui(ui);
         ui.separator();
         self.vfd.settings_ui(ui);
@@ -756,7 +765,7 @@ impl App {
                 ui.label(RichText::new("Stop the machine to apply").color(MUTED));
             }
         });
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.vertical(|ui| {
             if !self.draft.import_notes.is_empty() {
                 egui::Frame::new().fill(RAISED).inner_margin(8).corner_radius(6).show(ui, |ui| {
                     ui.horizontal(|ui| {

@@ -29,7 +29,7 @@ pub const VERSION: &str = concat!(
 /// Built with uncommitted changes, so the commit alone doesn't say what's running.
 pub const DIRTY: bool = !env!("RCNC_DIRTY").is_empty();
 
-const USAGE: &str = "usage: cnc-controller [--renderer=auto|dx12|vulkan|gl] [--sim [--sim-stock=X,Y,H] [--sim-bores=X,Y;X,Y [--sim-chips]] [--sim-audio=cut.wav]] [program.nc]
+const USAGE: &str = "usage: cnc-controller [--renderer=auto|dx12|vulkan|gl] [--sim [--sim-stock=X,Y,H] [--sim-bores=X,Y;X,Y [--sim-chips]] [--sim-rack] [--sim-audio=cut.wav]] [program.nc]
 
   --renderer=R         what draws the window, for this start (machine.json \"renderer\" otherwise):
                        auto (Direct3D 12 on Windows, OpenGL elsewhere), dx12, vulkan or gl (OpenGL,
@@ -40,6 +40,8 @@ const USAGE: &str = "usage: cnc-controller [--renderer=auto|dx12|vulkan|gl] [--s
                        for the probe to find
   --sim-bores=X,Y;X,Y  Ø8 bores through that block, X,Y mm from its middle (for FIND_BORES)
   --sim-chips          a chip in the first of those bores, knocked off by the first try (for Probe again)
+  --sim-rack           stand a tool rack in the simulator (the settings' pockets, or T1-T3 and the probe if
+                       there are none) with every tool in its pocket, to try programs with tool changes
   --sim-audio=cut.wav  play a recording in place of the microphone";
 
 fn main() -> eframe::Result<()> {
@@ -58,6 +60,7 @@ fn main() -> eframe::Result<()> {
     let mut bores: Vec<[f64; 2]> = vec![];
     let mut chips = false;
     let mut renderer = None;
+    let mut rack = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--sim" => simulate = true,
@@ -69,6 +72,7 @@ fn main() -> eframe::Result<()> {
                 }
             },
             "--sim-chips" => chips = true,
+            "--sim-rack" => rack = true,
             _ if arg.starts_with("--sim-bores=") => {
                 for xy in arg["--sim-bores=".len()..].split(';').filter(|v| !v.trim().is_empty()) {
                     let v: Vec<f64> = xy.split(',').filter_map(|v| v.trim().parse().ok()).collect();
@@ -107,18 +111,6 @@ fn main() -> eframe::Result<()> {
     }
 
     let clock = Arc::new(RealClock::new());
-    let backend: Box<dyn Backend> = if simulate {
-        let mut sim = Simulator::new(clock.clone());
-        if let Some([x, y, h]) = stock {
-            sim.add_stock(&MachineConfig::dmc2(), x, y, h);
-            for (i, [bx, by]) in bores.iter().enumerate() {
-                sim.add_bore(&MachineConfig::dmc2(), *bx, *by, 8.0, chips && i == 0);
-            }
-        }
-        Box::new(sim)
-    } else {
-        Box::new(BlueSkyBoard::new(BoardSetup::dmc2()))
-    };
     // Settings, tool table and work offsets live in the data folder and are
     // saved as they change; the DMC2 defaults apply until something is saved.
     // The simulator keeps its own, so trying things out never changes the real machine's.
@@ -136,6 +128,29 @@ fn main() -> eframe::Result<()> {
             MachineConfig::dmc2()
         }
     };
+    let mut config = config;
+    let mut racked: Vec<u32> = vec![];
+    let backend: Box<dyn Backend> = if simulate {
+        let mut sim = Simulator::new(clock.clone());
+        if let Some([x, y, h]) = stock {
+            sim.add_stock(&MachineConfig::dmc2(), x, y, h);
+            for (i, [bx, by]) in bores.iter().enumerate() {
+                sim.add_bore(&MachineConfig::dmc2(), *bx, *by, 8.0, chips && i == 0);
+            }
+        }
+        if rack {
+            if config.atc.pockets.is_empty() {
+                machine::sim::add_demo_rack(&mut config);
+            }
+            // every tool in its pocket, each a little longer than the last
+            let tools: Vec<(u32, f64)> = config.atc.pockets.iter().enumerate().map(|(i, p)| (p.tool, 5.0 + 3.0 * i as f64)).collect();
+            racked = tools.iter().map(|t| t.0).collect();
+            sim.add_rack(&config, &tools);
+        }
+        Box::new(sim)
+    } else {
+        Box::new(BlueSkyBoard::new(BoardSetup::dmc2()))
+    };
     // Windows sleeps in 15.6 ms ticks unless asked: the controller's 5 ms
     // loop would really run at 15.6 ms and eat into the board's motion buffer.
     #[cfg(windows)]
@@ -151,6 +166,13 @@ fn main() -> eframe::Result<()> {
     let _ = app::RENDERER.set(renderer);
     let mut controller = Controller::new(config, backend, clock);
     controller.persist_to(data.clone());
+    if !racked.is_empty() {
+        // the simulated rack starts full with the spindle empty, whatever the last run left
+        controller.handle(machine::Command::AtcSetSpindle { tool: 0, empty: true });
+        for tool in racked {
+            controller.handle(machine::Command::AtcSetPocket { tool, full: true });
+        }
+    }
     if let Some(e) = settings_error {
         controller.report_alarm(e);
     }
