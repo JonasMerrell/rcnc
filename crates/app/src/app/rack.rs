@@ -56,7 +56,7 @@ impl App {
         ui.add_space(4.0);
         let mut remove = None;
         egui::Grid::new("rack-pockets").num_columns(8).spacing([10.0, 4.0]).show(ui, |ui| {
-            for h in ["Tool", "Kind", "X", "Y", "Seat Z", "In its pocket", "", ""] {
+            for h in ["Tool (T0: not used)", "Kind", "X", "Y", "Seat Z", "In its pocket", "", ""] {
                 ui.label(RichText::new(h).color(MUTED));
             }
             ui.end_row();
@@ -97,8 +97,12 @@ impl App {
         }
         ui.horizontal(|ui| {
             if ui.add_enabled(idle, Button::new("Add a pocket")).clicked() {
-                // the next pocket along X, 40 mm on from the last
-                let next = c.atc.pockets.last().map(|p| Pocket { tool: 0, x: p.x + 40.0, kind: PocketKind::Tool, ..p.clone() }).unwrap_or_else(|| Pocket {
+                // the next pocket along X: the same step as between the last two, or 50 mm (the rev G rack's pitch)
+                let step = match c.atc.pockets.as_slice() {
+                    [.., a, b] if (b.x - a.x).abs() > 1.0 => b.x - a.x,
+                    _ => 50.0,
+                };
+                let next = c.atc.pockets.last().map(|p| Pocket { tool: 0, x: p.x + step, kind: PocketKind::Tool, ..p.clone() }).unwrap_or_else(|| Pocket {
                     x: s.machine[0],
                     y: s.machine[1],
                     seat_z: s.machine[2],

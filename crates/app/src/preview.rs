@@ -597,7 +597,7 @@ mod tests {
         let pocket = |tool, x: f64| Pocket { tool, x, y: 500.0, seat_z: -80.0, kind: PocketKind::Tool };
         Setup {
             rack: Some(RackSetup {
-                settings: AtcSettings { enabled: true, pockets: vec![pocket(1, 100.0), pocket(2, 140.0)], ..Default::default() },
+                settings: AtcSettings { enabled: true, pockets: vec![pocket(1, 100.0), pocket(2, 140.0)], approach_dy: -45.0, ..Default::default() },
                 state: AtcState { in_pocket: [1, 2].into(), spindle_empty: true, ..Default::default() },
                 loaded: 0,
                 travel_feed: 3000.0,

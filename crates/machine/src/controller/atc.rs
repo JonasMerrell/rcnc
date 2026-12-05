@@ -487,6 +487,8 @@ mod tests {
             enabled: true,
             pockets: vec![pocket(1, 100.0, PocketKind::Tool), pocket(2, 140.0, PocketKind::Tool), pocket(99, 60.0, PocketKind::Probe)],
             clearance_z: at(2, 125.0),
+            // near the Y home end: approached from below
+            approach_dy: -45.0,
             ..Default::default()
         };
         c.atc = atc;

@@ -156,7 +156,10 @@ impl Default for AtcSettings {
             pockets: Vec::new(),
             clearance_z: 0.0,
             max_stickout: 35.0,
-            approach_dy: -45.0,
+            // +Y of the pocket: the DMC2's rack is at the low-Y end of the table's travel (about 15 mm
+            // from it), so the spindle can only come in from the +Y side, which is also the move that
+            // lets the striker open the lid. (-45 sent Y towards its end stop on the first try.)
+            approach_dy: 45.0,
             lid_feed: 1500.0,
             approach_feed: 1500.0,
             pitch: 1.5,
@@ -256,14 +259,12 @@ impl AtcSettings {
             return Ok(());
         }
         let positive = |name: &str, v: f64| if v.is_finite() && v > 0.0 { Ok(()) } else { Err(format!("tool rack: {name} must be more than 0")) };
-        if self.pockets.is_empty() {
-            return Err("tool rack: it is on but has no pockets".into());
+        // A pocket with tool number 0 is not in use (taught, but no tool lives there yet).
+        if !self.pockets.iter().any(|p| p.tool != 0) {
+            return Err("tool rack: it is on but no pocket has a tool number".into());
         }
         let mut seen = BTreeSet::new();
-        for p in &self.pockets {
-            if p.tool == 0 {
-                return Err("tool rack: a pocket has no tool number".into());
-            }
+        for p in self.pockets.iter().filter(|p| p.tool != 0) {
             if !seen.insert(p.tool) {
                 return Err(format!("tool rack: T{} has two pockets", p.tool));
             }
@@ -574,6 +575,8 @@ mod tests {
         AtcSettings {
             enabled: true,
             clearance_z: 0.0,
+            // this test rack is near the Y home switch (512), so it is approached from below
+            approach_dy: -45.0,
             pockets: vec![
                 Pocket { tool: 1, x: 100.0, y: 500.0, seat_z: -80.0, kind: PocketKind::Tool },
                 Pocket { tool: 2, x: 140.0, y: 500.0, seat_z: -80.0, kind: PocketKind::Tool },
@@ -679,6 +682,15 @@ mod tests {
         let mut bad = s.clone();
         bad.approach_dy = 45.0;
         assert!(bad.validate(&c).unwrap_err().contains("home switch"));
+        // a pocket without a tool number is simply not used
+        let mut spare = s.clone();
+        spare.pockets.push(Pocket { tool: 0, x: 180.0, ..spare.pockets[0].clone() });
+        spare.pockets.push(Pocket { tool: 0, x: 220.0, ..spare.pockets[0].clone() });
+        spare.validate(&c).unwrap();
+        assert!(spare.pocket(0).is_none());
+        let mut none = s.clone();
+        none.pockets.iter_mut().for_each(|p| p.tool = 0);
+        assert!(none.validate(&c).unwrap_err().contains("no pocket has a tool number"));
         let mut bad = s.clone();
         bad.pockets[1].tool = 1;
         assert!(bad.validate(&c).unwrap_err().contains("two pockets"));
