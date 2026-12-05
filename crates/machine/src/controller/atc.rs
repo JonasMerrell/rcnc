@@ -212,14 +212,13 @@ impl Controller {
         })
     }
 
-    /// Put the tool in the spindle into pocket `p`: reverse spin above the lock, feed down into the
-    /// top of the lock and straight back up while the nut unscrews, stop, lift clear. `raise`: mm
+    /// Put the tool in the spindle into pocket `p`: reverse spin above the lock, plunge the nut down
+    /// between the dogs to just above the floor, wait while it unscrews, lift, stop. `raise`: mm
     /// higher than normal (a nut already part unscrewed by a first try hangs lower).
     fn atc_drop_steps(&mut self, p: &Pocket, raise: f64) -> Vec<Step> {
         let s = self.config.atc.clone();
         let l = s.levels(p);
         let r = s.recipe(p.kind).clone();
-        let f = s.thread_feed(r.unload_rpm);
         let clear = self.atc_clearance();
         let tool = p.tool;
         self.stage(ToolChangeStage::DroppingOff);
@@ -233,16 +232,17 @@ impl Controller {
         self.probe_runout = None;
         self.info(format!("Tool rack: putting T{tool} into its pocket at {:.0} rpm reverse", r.unload_rpm));
         let mut steps = self.atc_over(p);
-        steps.push(go(2, l.above_lock + raise, s.approach_feed));
+        steps.push(go(2, l.release_start + raise, s.approach_feed));
         steps.push(then(move |c, _| {
             c.atc_spin(-r.unload_rpm);
             Ok(vec![])
         }));
         steps.push(Step::Wait(s.spin_up));
         steps.push(self.atc_heard_check(r.unload_rpm, "release"));
-        steps.push(Step::FeedTo { axis: 2, to: l.tap + raise, feed: f });
-        steps.push(Step::FeedTo { axis: 2, to: l.released + raise, feed: f });
+        // plunge the tight nut between the dogs, wait while it unscrews into the pocket, lift off it
+        steps.push(Step::FeedTo { axis: 2, to: l.release_bottom + raise, feed: s.release_feed });
         steps.push(Step::Wait(s.unload_dwell));
+        steps.push(Step::FeedTo { axis: 2, to: l.released + raise, feed: s.release_lift_feed });
         steps.push(then(|c, _| {
             c.atc_spin(0.0);
             Ok(vec![])
@@ -341,10 +341,11 @@ impl Controller {
         self.atc.spindle_empty = false;
         let probe = p.kind == PocketKind::Probe;
         self.info(format!(
-            "Tool rack: picking up T{tool}{}: thread on at {:.0} rpm, {}",
+            "Tool rack: picking up T{tool}{}: {} at {:.0} rpm{}",
             if probe { " (the touch probe)" } else { "" },
+            if r.taps == 0 { "thread on and tighten in one pass" } else { "thread on" },
             r.start_rpm,
-            if r.taps == 0 { "no taps".to_string() } else { format!("{} tap{} at {:.0} rpm", r.taps, if r.taps == 1 { "" } else { "s" }, r.load_rpm) }
+            if r.taps == 0 { String::new() } else { format!(", {} tap{} at {:.0} rpm", r.taps, if r.taps == 1 { "" } else { "s" }, r.load_rpm) }
         ));
         let mut steps = self.atc_over(p);
         steps.push(go(2, l.thread_start, s.approach_feed));
@@ -557,21 +558,16 @@ mod tests {
         assert_eq!(
             ev,
             [
-                "T1 threaded on at 600 rpm",
-                "tap on T1 at 1500 rpm",
-                "tap on T1 at 1500 rpm",
-                "T1 released into pocket 0 at 1800 rpm",
-                "T2 threaded on at 600 rpm",
-                "tap on T2 at 1500 rpm",
-                "tap on T2 at 1500 rpm",
-                "T2 released into pocket 1 at 1800 rpm",
-                "T1 threaded on at 600 rpm",
-                "tap on T1 at 1500 rpm",
-                "tap on T1 at 1500 rpm",
+                "T1 threaded on at 3000 rpm",
+                "T1 released into pocket 0 at 3000 rpm",
+                "T2 threaded on at 3000 rpm",
+                "T2 released into pocket 1 at 3000 rpm",
+                "T1 threaded on at 3000 rpm",
             ]
         );
+        assert_eq!(r.taps, 0);
         assert_eq!(r.held.map(|t| t.number), Some(1));
-        assert!(r.max_rpm <= 1800.0);
+        assert!(r.max_rpm <= 3000.0);
         // rcnc's own picture of the rack agrees
         assert_eq!(s.loaded_tool, 1);
         assert_eq!(s.atc.spindle_tool, 1);
@@ -587,6 +583,21 @@ mod tests {
         assert!((t2 - t1 - 7.0).abs() < 0.02, "T2 is 7 mm longer than T1: {t1} {t2}");
         assert!((s.machine[2] - (t1 + 100.0 - top)).abs() < 0.02, "{:?} top {top}", s.machine);
         assert!(logged(&c, "T1 measured; 0.000 mm"), "{:?}", s.log);
+    }
+
+    #[test]
+    fn extra_taps_can_still_be_asked_for() {
+        let (mut c, clock, rack) = setup(&[(1, 5.0)], None, |_| {});
+        c.config.atc.tool = machine_recipe(600.0, 1500.0, 1800.0, 2);
+        run_program(&mut c, &clock, "T1 M6\nT0 M6\nM30");
+        assert_eq!(c.mode(), Mode::Idle, "{:?}", c.snapshot().log);
+        let r = rack.lock().unwrap();
+        assert!(r.crashes.is_empty(), "{:?}", r.crashes);
+        assert_eq!(r.events, ["T1 threaded on at 600 rpm", "tap on T1 at 1500 rpm", "tap on T1 at 1500 rpm", "T1 released into pocket 0 at 1800 rpm"]);
+    }
+
+    fn machine_recipe(start_rpm: f64, load_rpm: f64, unload_rpm: f64, taps: u32) -> crate::atc::Recipe {
+        crate::atc::Recipe { start_rpm, load_rpm, unload_rpm, taps }
     }
 
     #[test]
@@ -780,7 +791,7 @@ mod tests {
                 c.update();
                 t += 0.005;
                 let s = c.snapshot();
-                if s.spindle == gcode::Spindle::Ccw && s.machine[2] < l.above_lock - 0.01 && down.is_none() {
+                if s.spindle == gcode::Spindle::Ccw && s.machine[2] < l.release_start - 0.01 && down.is_none() {
                     down = Some(t);
                 }
                 if down.is_some() && up.is_none() && s.machine[2] >= l.released - 0.01 {
@@ -794,8 +805,8 @@ mod tests {
         };
         let (thread_full, total_full) = time(1.0);
         let (thread_slow, total_slow) = time(0.2);
-        // 5 mm down and 13 mm up at 2025 mm/min: about 0.55 s
-        assert!((thread_full - 0.56_f64).abs() < 0.12, "{thread_full}");
+        // 12 mm down at 6000 mm/min, 0.4 s wait, 15 mm up at 3000: about 0.85 s
+        assert!((thread_full - 0.85_f64).abs() < 0.15, "{thread_full}");
         assert!((thread_slow - thread_full).abs() < 0.05, "{thread_slow} vs {thread_full}");
         assert!(total_slow > 1.5 * total_full);
     }

@@ -127,9 +127,10 @@ pub struct SimPocket {
 pub struct SimRack {
     pub pockets: Vec<SimPocket>,
     pub held: Option<SimTool>,
-    /// Lock height and thread length, Z steps.
+    /// Lock height, thread length and how far the sprung floor can be pushed down, Z steps.
     pub lock: i64,
     pub thread: i64,
+    pub travel: i64,
     pub stuck: VecDeque<i64>,
     pub no_thread: u32,
     pub taps: u32,
@@ -155,7 +156,7 @@ impl SimRack {
         let hang = self.held.map_or(0, |t| t.unscrewed);
         // where the nut's bottom meets the top of the lock, as a spindle Z
         let lock_top = seat + self.lock + hang;
-        if z < seat - 2 * z_mm {
+        if z < seat - self.travel.max(2 * z_mm) {
             self.note_crash(format!("spindle driven {} steps below pocket {i}'s seat", seat - z));
         }
         if self.held.is_some() && full && z < seat + self.thread + self.lock {
@@ -311,6 +312,7 @@ impl Simulator {
                 .collect(),
             lock: (c.atc.lock_height * zs) as i64,
             thread: (c.atc.thread_length * zs) as i64,
+            travel: (c.atc.ring_travel * zs) as i64,
             ..Default::default()
         };
         let rack = Arc::new(Mutex::new(rack));

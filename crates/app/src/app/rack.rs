@@ -146,12 +146,12 @@ impl App {
                 ui.label(RichText::new(format!("The clearance Z must be at least {need:.1} to carry the longest tool over the rack.")).size(12.0).color(if a.clearance_z < need { AMBER } else { MUTED }));
             }
         });
-        egui::CollapsingHeader::new("Spin sequence (from the simulation)").id_salt("rack-seq").show(ui, |ui| {
+        egui::CollapsingHeader::new("Spin sequence").id_salt("rack-seq").show(ui, |ui| {
             egui::Grid::new("rack-seq-grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-                changed |= labelled(ui, "Cutter: thread-on speed", &mut a.tool.start_rpm, 10.0, " rpm");
-                changed |= labelled(ui, "Cutter: tap speed (load)", &mut a.tool.load_rpm, 10.0, " rpm");
+                changed |= labelled(ui, "Cutter: thread-on speed (tightens it too)", &mut a.tool.start_rpm, 10.0, " rpm");
+                changed |= labelled(ui, "Cutter: speed of extra taps", &mut a.tool.load_rpm, 10.0, " rpm");
                 changed |= labelled(ui, "Cutter: release speed (unload, reverse)", &mut a.tool.unload_rpm, 10.0, " rpm");
-                ui.label(RichText::new("Cutter: taps").color(MUTED));
+                ui.label(RichText::new("Cutter: extra taps").color(MUTED));
                 changed |= ui.add(DragValue::new(&mut a.tool.taps).range(0..=5)).changed();
                 ui.end_row();
                 changed |= labelled(ui, "Probe: thread-on speed", &mut a.probe.start_rpm, 10.0, " rpm");
@@ -169,20 +169,25 @@ impl App {
                 changed |= labelled(ui, "Lock height above the pocket floor", &mut a.lock_height, 0.1, " mm");
                 changed |= labelled(ui, "Tap depth below the lock's top", &mut a.tap_below_top, 0.1, " mm");
                 changed |= labelled(ui, "Lift between taps", &mut a.tap_retract, 0.1, " mm");
-                changed |= labelled(ui, "Lift after the release", &mut a.unload_lift, 0.1, " mm");
+                changed |= labelled(ui, "Ring travel (how far the pocket floor gives)", &mut a.ring_travel, 0.1, " mm");
+                changed |= labelled(ui, "Release: start above the lock's top", &mut a.release_start_gap, 0.1, " mm");
+                changed |= labelled(ui, "Release: stop above the pocket floor", &mut a.release_floor_gap, 0.1, " mm");
+                changed |= labelled(ui, "Release: plunge feed", &mut a.release_feed, 50.0, " mm/min");
+                changed |= labelled(ui, "Release: lift after the wait", &mut a.unload_lift, 0.1, " mm");
+                changed |= labelled(ui, "Release: lift feed", &mut a.release_lift_feed, 50.0, " mm/min");
                 changed |= labelled(ui, "Wait at the top of a tap", &mut a.tap_top_dwell, 0.01, " s");
                 changed |= labelled(ui, "Wait at the bottom of a tap", &mut a.tap_bottom_dwell, 0.01, " s");
-                changed |= labelled(ui, "Wait after the release lift", &mut a.unload_dwell, 0.01, " s");
+                changed |= labelled(ui, "Release: wait at the bottom", &mut a.unload_dwell, 0.01, " s");
                 changed |= labelled(ui, "Spin-up wait", &mut a.spin_up, 0.1, " s");
                 changed |= labelled(ui, "Spin-down wait", &mut a.spin_down, 0.1, " s");
             });
             let f = |rpm: f64| a.feed_ratio * a.pitch * rpm;
             ui.label(
                 RichText::new(format!(
-                    "Z feeds: thread-on {:.0}, taps {:.0}, release {:.0} mm/min. These keep their feed whatever the feed override says.",
+                    "Z feeds: thread-on {:.0}, extra taps {:.0}, release plunge {:.0} mm/min. These keep their feed whatever the feed override says.",
                     f(a.tool.start_rpm),
                     f(a.tool.load_rpm),
-                    f(a.tool.unload_rpm)
+                    a.release_feed
                 ))
                 .size(12.0)
                 .color(MUTED),

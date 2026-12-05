@@ -2,9 +2,11 @@
 
 A rack of pockets, each holding one ER20 collet nut with its collet and tool. A pocket stops the nut
 turning; the spindle's own rotation unscrews the nut into the pocket (reverse) or screws the next
-one on (forward). Tightening comes from the rotor's inertia meeting the pocket's stop ("taps"), not
-from motor torque. The sequence and its default numbers come from the simulator in the DMC2
-project (`~/dmc2/atc-rapid/sim/REPORT.md`).
+one on (forward). Tightening comes from the rotor's inertia, not from motor torque: the nut is
+threaded on in one fast pass while the pocket's dogs hold it, and the rotor stops against the
+seated nut. The sequence and its default numbers are the ones that worked on the DMC2's printed
+test pocket on 2026-11-27 and 28 (test programs 7 and 10 in `~/dmc2/atc-rapid/proto/test`). No
+torque was measured there, and the real rack with aluminium lock rings has not been run yet.
 
 `M6 Tn` uses the rack when the tool in the spindle and the wanted tool both have a pocket (or the
 spindle is empty). Any other change is the guided change by hand, as before. `M6 T0` puts the tool
@@ -15,17 +17,18 @@ away and leaves the spindle empty.
 1. Spindle and coolant off, wait, Z up to the clearance height. Every sideways move is at that
    height with the spindle stopped. Nothing is a rapid.
 2. **Drop-off**: over the old tool's pocket (X, then Y to the approach point, then in along Y, which
-   opens the lid). Down to just above the lock. Reverse at the release speed, wait. Feed down into
-   the top of the lock and straight back up at 0.75 x pitch x rpm while the nut unscrews. Stop,
-   lift clear, back out.
+   opens the lid). Down until the nut is 2 mm above the lock. Reverse at the release speed, wait.
+   Plunge fast (6000 mm/min) until the nut is 2 mm above the pocket floor, wait 0.4 s while it
+   unscrews into the pocket, lift 15 mm still in reverse. Stop, lift clear, back out.
 3. **Empty check**: at the tool setter, search down to a little below where that tool's tip touched
    when it was picked up. No touch: the spindle is empty. A touch: the tool is still there, lower
    by however far the nut unscrewed. rcnc tries the drop-off once more, that much higher, then
    stops.
-4. **Pickup**: over the new tool's pocket, down to 1 mm above the threads touching. Forward at the
-   thread-on speed, wait. Feed down to just below the seat (the nut threads on and seats). Then
-   the taps: lift clear of the lock, tap speed, feed down into the top of the lock, twice.
-   Stop, lift clear, back out.
+4. **Pickup**: over the new tool's pocket, down to 3 mm above the threads touching. Forward at
+   3000 rpm, wait. Feed down at 0.9 x pitch x rpm (4050 mm/min) to 3 mm below the seat: the nut
+   threads on and tightens in that one pass, pushing the sprung ring down 3 mm. Stop, lift clear,
+   back out. Extra taps can be switched on per kind of pocket; the default is none, because on the
+   test pocket a spinning nut rode on top of the dogs instead of dropping between them.
 5. **Measure** the new tool twice on the tool setter (the existing check). No touch means the nut
    never threaded on: the change stops. With the stick-out check calibrated, a tool that sticks out
    wrongly pauses as before.
@@ -53,9 +56,9 @@ Wiring and settings, in this order. Nothing here should be done with tools in th
    in reverse**. Test: MDI `M4 S600`, look at the nut: it must turn the other way. `M5`.
    - The other route, reverse over RS-485, is **not implemented**: rcnc's VFD link is read-only,
      and commanding the drive over Modbus needs its run source (F001) changed.
-2. **Low speeds.** MDI `M3 S600` and `M3 S1500`: check the spindle really turns at about those
+2. **Low speeds.** MDI `M3 S600` and `M3 S3000`: check the spindle really turns at about those
    speeds (the analogue speed reference may have a dead band at the bottom). The spin-up wait under
-   *Spin sequence* (1.5 s) must be longer than the drive takes to reach 1800 rpm from rest.
+   *Spin sequence* (2 s) must be longer than the drive takes to reach 3000 rpm from rest.
 3. **Tool setter and stick-out check** set up as for the guided change (Tools page). The empty
    check uses each tool's pickup measurement; for a tool never measured it needs the stick-out
    check calibrated, or it is skipped (rcnc says so).
@@ -66,7 +69,7 @@ Wiring and settings, in this order. Nothing here should be done with tools in th
    spindle by hand. Home. Jog over the pocket and down into it until the nut just rests on the
    pocket's floor, centred (the nut turns freely by hand between the dogs, the same gap all round).
    Press **Teach here** on that pocket's row: X, Y and the seat Z are taken. Repeat per pocket, or
-   teach the two end pockets and type the ones between (40 mm pitch). Set each row's tool number
+   teach the two end pockets and type the ones between (50 mm pitch on the rev G rack). Set each row's tool number
    and kind (the probe's pocket: *Probe*).
 6. **Clearance Z** high enough to carry the longest tool over the rack; the page says the minimum.
    rcnc refuses a change if the top of Z is lower than that.
@@ -85,8 +88,8 @@ Wiring and settings, in this order. Nothing here should be done with tools in th
    the alarm "No tool was found on the setter": correct. Check the spindle nose came down centred
    on the pocket and stopped 0.5 mm below the seat.
 3. Set the spindle *Empty*, put T1's nut in its pocket by hand, `T1 M6`. Check the nut with a
-   torque wrench (simulation: about 20 N·m with 2 taps at 1500 rpm; under 12 N·m: add a tap or see
-   the report's calibration tests).
+   torque wrench or spanners. On the printed test pocket 3000 rpm felt as tight as by hand with
+   wrenches; 2000 rpm was looser.
 4. `T0 M6`: the tool goes back; the empty check passes.
 5. Ten changes between two tools without cutting, watching the setter readings in the log
    ("T1 measured; 0.012 mm longer than at its last pickup"). Scatter over ~0.05 mm means the nut is
@@ -103,19 +106,23 @@ Wiring and settings, in this order. Nothing here should be done with tools in th
 | `max_stickout` | 35 | Longest tool below the nut, for the clearance check (65 with the probe tower). |
 | `approach_dy` | -45 | The spindle goes to the pocket's X at this Y offset, then feeds in (the lid opens). |
 | `lid_feed`, `approach_feed` | 1500 | mm/min under the lid, and down over a pocket. |
-| `pitch`, `thread_length` | 1.5, 9 | The nut's thread. |
-| `thread_start_gap` | 1 | The pickup starts the spindle this far above the threads touching. |
-| `engage_depth` | 0.5 | Threading on ends this far below the seat. |
-| `lock_height` | 8 | The pocket's dogs above its floor. |
-| `tap_below_top` | 2.5 | A tap (and the release) goes this far into the top of the lock. |
-| `tap_retract` | 5 | Lift between taps (must clear the lock). |
-| `unload_lift` | 13 | Lift straight after the release (at least the thread length). |
-| `feed_ratio` | 0.75 | Z feed while a thread turns, as a share of pitch x rpm. Never over 1. |
-| `tool` `start_rpm` / `load_rpm` / `unload_rpm` / `taps` | 600 / 1500 / 1800 / 2 | Cutters. |
-| `probe` ... | 600 / 600 / 1000 / 0 | The touch probe: threaded on, no taps. |
-| `tap_top_dwell`, `tap_bottom_dwell`, `unload_dwell` | 0.25, 0.1, 0.15 s | Waits. |
-| `spin_up`, `spin_down` | 1.5, 2 s | Waits for the drive to reach a change speed and to stop. |
-| `max_rpm` | 2000 | No change speed above this is accepted. |
+| `pitch`, `thread_length` | 1.5, 5.5 | The nut's thread. 5.5 mm was read off photos, not measured. |
+| `thread_start_gap` | 3 | The pickup starts the spindle this far above the threads touching. |
+| `engage_depth` | 3 | Threading on ends this far below the seat. |
+| `ring_travel` | 7 | How far the pocket's sprung ring can be pushed down. |
+| `lock_height` | 12 | The pocket's dogs above its floor. |
+| `release_start_gap` | 2 | The release starts the spindle with the nut this far above the lock. |
+| `release_floor_gap` | 2 | The release plunge stops with the nut this far above the floor. |
+| `release_feed` | 6000 | Feed of the release plunge, mm/min. |
+| `unload_lift`, `release_lift_feed` | 15, 3000 | Lift after the release wait, in reverse. |
+| `feed_ratio` | 0.9 | Z feed while a thread turns, as a share of pitch x rpm. Never over 1. |
+| `tool` `start_rpm` / `load_rpm` / `unload_rpm` / `taps` | 3000 / 3000 / 3000 / 0 | Cutters. |
+| `probe` ... | 600 / 600 / 1000 / 0 | The touch probe. Never tried. |
+| `tap_below_top`, `tap_retract` | 2.5, 5 | Only for extra taps: depth into the lock, lift between. |
+| `tap_top_dwell`, `tap_bottom_dwell` | 0.25, 0.1 s | Waits for extra taps and after threading on. |
+| `unload_dwell` | 0.4 s | Wait at the bottom of the release plunge. |
+| `spin_up`, `spin_down` | 2, 3 s | Waits for the drive to reach a change speed and to stop. |
+| `max_rpm` | 3500 | No change speed above this is accepted. |
 | `verify_dropoff` | true | The empty check after a drop-off. |
 | `empty_check_depth` | 4 | That check searches this far below the tool's pickup touch. |
 | `retries` | 1 | Drop-offs tried again. |
@@ -129,8 +136,7 @@ tool was moved by hand while rcnc was closed.
 ## The touch probe's pocket
 
 - A wired probe cannot live in the rack. This is for a wireless one.
-- It is threaded on at 600 rpm with no taps (about 6.5 N·m in the simulation) and released at
-  1000 rpm. Check the maker's maximum spindle speed for the probe before using even that; some
+- It is threaded on at 600 rpm with no taps and released at 1000 rpm. Neither has been tried. Check the maker's maximum spindle speed for the probe before using even that; some
   switch on by being spun, some forbid rotation.
 - Outside a change the spindle still refuses to start with the probe loaded.
 - Every clamp moves the stylus a little: rcnc forgets the probe's runout at each change and says so.

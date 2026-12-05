@@ -1,12 +1,14 @@
 //! Automatic tool change with a nut-spinner rack (RapidChange style): a row of pockets, each holding
 //! one ER collet nut with its collet and tool. A pocket stops the nut turning, and the spindle's own
 //! rotation screws the nut off (reverse) or on (forward). Tightening comes from the rotor's inertia
-//! meeting the pocket's stop (a "tap"), not from motor torque.
+//! meeting the pocket's stop, not from motor torque: the nut is threaded on in one fast pass while
+//! the pocket's dogs hold it, and the rotor stops against the seated nut.
 //!
 //! This module holds the settings, what rcnc remembers about the rack (which tool is in the spindle,
 //! which pockets are full), and the geometry of a change as a list of moves, which the controller
-//! runs and the preview draws. The numbers come from the simulator in the DMC2 project
-//! (`atc-rapid/sim/REPORT.md`); see `docs/atc-nut-spinner.md` for setting it up.
+//! runs and the preview draws. The default numbers are the ones proven on the DMC2's printed test
+//! pocket (2026-11-27/28): pickup in one pass at 3000 rpm with Z at 0.9 x the thread's speed, release
+//! by plunging the tight nut between the dogs in reverse. See `docs/atc-nut-spinner.md`.
 //!
 //! Heights are relative to a pocket's **seat**: the machine Z of the spindle at which a fully
 //! screwed-on nut's bottom face just rests on the pocket's floor.
@@ -19,7 +21,7 @@ use crate::config::MachineConfig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PocketKind {
-    /// A cutter: tightened with taps.
+    /// A cutter.
     #[default]
     Tool,
     /// The touch probe: threaded on gently, no taps, and a slower release.
@@ -50,20 +52,22 @@ impl Default for Pocket {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Recipe {
-    /// Forward rpm while the nut threads on.
+    /// Forward rpm while the nut threads on. With no taps this pass also tightens it.
     pub start_rpm: f64,
-    /// Forward rpm of the tightening taps.
+    /// Forward rpm of the extra tightening taps, if any.
     pub load_rpm: f64,
     /// Reverse rpm of the release.
     pub unload_rpm: f64,
-    /// Tightening taps after the nut has threaded on.
+    /// Extra tightening taps after the nut has threaded on (0: the one pass is all).
     pub taps: u32,
 }
 
 impl Default for Recipe {
     fn default() -> Self {
-        // Simulation: 17 / 24 / 34 N·m (5 / 50 / 95 %) on an ER20 nut with this spindle.
-        Recipe { start_rpm: 600.0, load_rpm: 1500.0, unload_rpm: 1800.0, taps: 2 }
+        // DMC2 test 7 / test 10: one pass at 3000 rpm was "as tight as with wrenches" (no torque
+        // measured); taps after a slow thread-on did not tighten because the spinning nut rides on
+        // top of the dogs.
+        Recipe { start_rpm: 3000.0, load_rpm: 3000.0, unload_rpm: 3000.0, taps: 0 }
     }
 }
 
@@ -94,14 +98,26 @@ pub struct AtcSettings {
     pub thread_start_gap: f64,
     /// Threading on ends this far below the seat (the nut pressed into the pocket's sprung floor).
     pub engage_depth: f64,
+    /// How far the pocket's sprung floor (the lock ring) can be pushed down. Threading on and the
+    /// release must stay inside it.
+    pub ring_travel: f64,
     /// How far the pocket's lock stands above its floor.
     pub lock_height: f64,
     /// A tap (and the release) brings the nut's bottom this far below the top of the lock.
     pub tap_below_top: f64,
     /// Lift between taps, from the tap height.
     pub tap_retract: f64,
-    /// Lift straight after the release, from the tap height, while the nut unscrews.
+    /// The release starts the spindle with the nut's bottom this far above the top of the lock.
+    pub release_start_gap: f64,
+    /// The release plunge stops with the (still tight) nut's bottom this far above the pocket floor.
+    pub release_floor_gap: f64,
+    /// Feed of the release plunge, mm/min. Fast, so the nut's corners get well down between the
+    /// dogs before the first one hits.
+    pub release_feed: f64,
+    /// Lift after the release, from the bottom of the plunge, with the spindle still in reverse.
     pub unload_lift: f64,
+    /// Feed of that lift, mm/min.
+    pub release_lift_feed: f64,
     /// Z feed while a nut threads on or off, as a share of pitch x rpm. Under 1: the spindle
     /// follows a little slower than the thread moves the nut.
     pub feed_ratio: f64,
@@ -112,7 +128,7 @@ pub struct AtcSettings {
     pub tap_top_dwell: f64,
     /// Wait at the bottom of a tap and after threading on, seconds.
     pub tap_bottom_dwell: f64,
-    /// Wait after the release lift, seconds.
+    /// Wait at the bottom of the release plunge while the nut unscrews into the pocket, seconds.
     pub unload_dwell: f64,
     /// Wait for the spindle to reach a change speed from rest, seconds (the VFD's ramp to ~2000 rpm).
     pub spin_up: f64,
@@ -144,23 +160,30 @@ impl Default for AtcSettings {
             lid_feed: 1500.0,
             approach_feed: 1500.0,
             pitch: 1.5,
-            thread_length: 9.0,
-            thread_start_gap: 1.0,
-            engage_depth: 0.5,
-            lock_height: 8.0,
+            // ~3.5 turns, read off photos of the DMC2's spindle nose (not measured)
+            thread_length: 5.5,
+            thread_start_gap: 3.0,
+            engage_depth: 3.0,
+            ring_travel: 7.0,
+            // rev G lock ring: dogs 12 mm tall
+            lock_height: 12.0,
             tap_below_top: 2.5,
             tap_retract: 5.0,
-            unload_lift: 13.0,
-            feed_ratio: 0.75,
+            release_start_gap: 2.0,
+            release_floor_gap: 2.0,
+            release_feed: 6000.0,
+            unload_lift: 15.0,
+            release_lift_feed: 3000.0,
+            feed_ratio: 0.9,
             tool: Recipe::default(),
-            // No taps: ~6.5 N·m holds a probe, and its electronics see a 600 rpm seat, not 1500 rpm hits.
+            // Gentle: a probe's electronics see a 600 rpm seat, not a 3000 rpm stop. Never tried.
             probe: Recipe { start_rpm: 600.0, load_rpm: 600.0, unload_rpm: 1000.0, taps: 0 },
             tap_top_dwell: 0.25,
             tap_bottom_dwell: 0.1,
-            unload_dwell: 0.15,
-            spin_up: 1.5,
-            spin_down: 2.0,
-            max_rpm: 2000.0,
+            unload_dwell: 0.4,
+            spin_up: 2.0,
+            spin_down: 3.0,
+            max_rpm: 3500.0,
             verify_dropoff: true,
             empty_check_depth: 4.0,
             retries: 1,
@@ -179,8 +202,12 @@ pub struct Levels {
     pub seated: f64,
     /// Bottom of a tap and of the release.
     pub tap: f64,
-    /// Top of a tap; where a drop-off starts the spindle.
+    /// Top of a tap.
     pub above_lock: f64,
+    /// Where a drop-off starts the spindle: the tight nut just above the lock.
+    pub release_start: f64,
+    /// Bottom of the release plunge.
+    pub release_bottom: f64,
     /// End of the release lift.
     pub released: f64,
 }
@@ -207,7 +234,9 @@ impl AtcSettings {
             seated: p.seat_z - self.engage_depth,
             tap,
             above_lock: tap + self.tap_retract,
-            released: tap + self.unload_lift,
+            release_start: p.seat_z + self.lock_height + self.release_start_gap,
+            release_bottom: p.seat_z + self.release_floor_gap,
+            released: p.seat_z + self.release_floor_gap + self.unload_lift,
         }
     }
 
@@ -248,6 +277,10 @@ impl AtcSettings {
             ("lock height", self.lock_height),
             ("tap lift", self.tap_retract),
             ("release lift", self.unload_lift),
+            ("release plunge feed", self.release_feed),
+            ("release lift feed", self.release_lift_feed),
+            ("ring travel", self.ring_travel),
+            ("release start gap", self.release_start_gap),
             ("lid feed", self.lid_feed),
             ("approach feed", self.approach_feed),
             ("top speed", self.max_rpm),
@@ -262,6 +295,23 @@ impl AtcSettings {
         }
         if self.tap_retract <= self.tap_below_top {
             return Err("tool rack: the lift between taps must clear the lock (more than the tap's depth below its top)".into());
+        }
+        if !(self.release_floor_gap >= 0.0 && self.release_floor_gap < self.lock_height) {
+            return Err("tool rack: the release must stop above the pocket floor and below the top of the lock".into());
+        }
+        if self.engage_depth >= self.ring_travel {
+            return Err("tool rack: threading on would push the pocket's ring past its travel (engage depth must be less than the ring travel)".into());
+        }
+        // the nut unscrews downwards at the bottom of the release: the floor gap plus the ring's travel must take it
+        if self.thread_length > self.release_floor_gap + self.ring_travel {
+            return Err("tool rack: the nut can't unscrew at the bottom of the release (thread length is more than the floor gap plus the ring travel)".into());
+        }
+        // Z must be able to follow the thread and do the plunge
+        let z_max = config.axes[2].max_velocity * 60.0;
+        for (name, feed) in [("thread-on", self.thread_feed(self.tool.start_rpm)), ("probe thread-on", self.thread_feed(self.probe.start_rpm)), ("release plunge", self.release_feed), ("release lift", self.release_lift_feed)] {
+            if feed > z_max + 1e-6 {
+                return Err(format!("tool rack: the {name} feed {feed:.0} mm/min is more than Z can do ({z_max:.0})"));
+            }
         }
         if self.unload_lift < self.thread_length {
             return Err("tool rack: the release lift must be at least the thread length, or the nut is still on when the spindle leaves".into());
@@ -488,13 +538,12 @@ pub fn plan(s: &AtcSettings, drop: Option<u32>, pick: Option<u32>, start: [f64; 
     if let Some(p) = drop.and_then(|t| s.pocket(t)) {
         let l = s.levels(p);
         let r = s.recipe(p.kind);
-        let f = s.thread_feed(r.unload_rpm);
         go(0, p.x, travel_feed, 0.0, &mut out);
         go(1, p.y + s.approach_dy, travel_feed, 0.0, &mut out);
         go(1, p.y, s.lid_feed, 0.0, &mut out);
-        go(2, l.above_lock, s.approach_feed, 0.0, &mut out);
-        go(2, l.tap, f, -r.unload_rpm, &mut out);
-        go(2, l.released, f, -r.unload_rpm, &mut out);
+        go(2, l.release_start, s.approach_feed, 0.0, &mut out);
+        go(2, l.release_bottom, s.release_feed, -r.unload_rpm, &mut out);
+        go(2, l.released, s.release_lift_feed, -r.unload_rpm, &mut out);
         go(2, clear, s.approach_feed, 0.0, &mut out);
         go(1, p.y + s.approach_dy, s.lid_feed, 0.0, &mut out);
     }
@@ -535,17 +584,18 @@ mod tests {
     }
 
     #[test]
-    fn levels_follow_the_simulated_sequence() {
+    fn levels_follow_the_proven_sequence() {
         let s = rack();
         let l = s.levels(&s.pockets[0]);
-        assert_eq!(l.thread_start, -70.0);
-        assert_eq!(l.seated, -80.5);
-        assert_eq!(l.tap, -74.5);
-        assert_eq!(l.above_lock, -69.5);
-        assert_eq!(l.released, -61.5);
-        // 0.75 x 1.5 mm x rpm
-        assert_eq!(s.thread_feed(600.0), 675.0);
-        assert_eq!(s.thread_feed(1800.0), 2025.0);
+        // pickup: 3 mm above the threads touching (5.5 above the seat), to 3 mm below the seat
+        assert_eq!(l.thread_start, -71.5);
+        assert_eq!(l.seated, -83.0);
+        // release: nut 2 mm above the 12 mm lock, plunge to 2 mm above the floor, lift 15
+        assert_eq!(l.release_start, -66.0);
+        assert_eq!(l.release_bottom, -78.0);
+        assert_eq!(l.released, -63.0);
+        // 0.9 x 1.5 mm x rpm: test 7's F4050 at 3000 rpm
+        assert!((s.thread_feed(3000.0) - 4050.0).abs() < 1e-9);
     }
 
     #[test]
@@ -591,7 +641,12 @@ mod tests {
         assert!(moves.iter().any(|m| m.rpm < 0.0 && m.to[0] == 100.0));
         assert!(moves.iter().any(|m| m.rpm > 0.0 && m.to[0] == 140.0));
         assert!(!moves.iter().any(|m| m.rpm < 0.0 && m.to[0] == 140.0));
-        // two taps: three forward descents
+        // no taps: one forward descent
+        assert_eq!(moves.iter().filter(|m| m.rpm > 0.0 && m.to[2] < -70.0).count(), 1);
+        // with taps asked for, each is one more
+        let mut tapped = rack();
+        tapped.tool.taps = 2;
+        let moves = plan(&tapped, Some(1), Some(2), [10.0, 300.0, -40.0], 3000.0);
         assert_eq!(moves.iter().filter(|m| m.rpm > 0.0 && m.to[2] < -70.0).count(), 3);
     }
 
@@ -619,7 +674,7 @@ mod tests {
         let s = rack();
         s.validate(&c).unwrap();
         let mut bad = s.clone();
-        bad.tool.load_rpm = 2500.0;
+        bad.tool.load_rpm = 4000.0;
         assert!(bad.validate(&c).unwrap_err().contains("top speed"));
         let mut bad = s.clone();
         bad.approach_dy = 45.0;
@@ -630,6 +685,12 @@ mod tests {
         let mut bad = s.clone();
         bad.feed_ratio = 1.2;
         assert!(bad.validate(&c).is_err());
+        let mut bad = s.clone();
+        bad.engage_depth = 7.5;
+        assert!(bad.validate(&c).unwrap_err().contains("ring"));
+        let mut bad = s.clone();
+        bad.release_feed = 60000.0;
+        assert!(bad.validate(&c).unwrap_err().contains("more than Z can do"));
         c.spindle_reversible = false;
         assert!(s.validate(&c).unwrap_err().contains("reverse"));
         // off: nothing is checked

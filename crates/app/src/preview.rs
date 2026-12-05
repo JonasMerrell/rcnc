@@ -614,9 +614,9 @@ mod tests {
         // T1 out, T1 away + T2 out; then T7 by hand (no pocket), and T1 by hand because T7 has no pocket to go to
         assert_eq!(path.rack_changes, 2);
         assert_eq!(path.hand_changes.iter().map(|h| (h.0, h.1)).collect::<Vec<_>>(), [(5, 7), (7, 1)]);
-        // the rack's moves are drawn: down to pocket 1's seat (-80.5) and pocket 2's
+        // the rack's moves are drawn: down to 3 mm below pocket 1's seat (-83) and pocket 2's
         let at = |x: f64, z: f64| path.segs.iter().any(|s| (s.b[0] - x).abs() < 1e-6 && (s.b[2] - z).abs() < 1e-6);
-        assert!(at(100.0, -80.5) && at(140.0, -80.5));
+        assert!(at(100.0, -83.0) && at(140.0, -83.0));
         // ... but the extent stays the part's: X 10 to 40, not the rack at X 140, Y 500
         assert!(path.max[0] <= 40.0 + 1e-9 && path.max[1] <= 300.0 + 1e-9, "{:?}", path.max);
     }
