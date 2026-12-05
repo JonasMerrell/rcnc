@@ -732,7 +732,14 @@ impl App {
         }
     }
 
+    /// The whole page scrolls. The sections above "Machine settings" (listening, spindle drive,
+    /// remote monitor) used to sit outside the scroll area: once they were taller than the window
+    /// the machine settings below them had no room left and could not be scrolled to.
     pub(super) fn settings_page(&mut self, ui: &mut egui::Ui) {
+        ScrollArea::vertical().id_salt("settings-page").auto_shrink([false, false]).show(ui, |ui| self.settings_page_body(ui));
+    }
+
+    fn settings_page_body(&mut self, ui: &mut egui::Ui) {
         self.ears.settings_ui(ui);
         ui.separator();
         self.vfd.settings_ui(ui);
@@ -758,7 +765,7 @@ impl App {
                 ui.label(RichText::new("Stop the machine to apply").color(MUTED));
             }
         });
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.vertical(|ui| {
             if !self.draft.import_notes.is_empty() {
                 egui::Frame::new().fill(RAISED).inner_margin(8).corner_radius(6).show(ui, |ui| {
                     ui.horizontal(|ui| {
