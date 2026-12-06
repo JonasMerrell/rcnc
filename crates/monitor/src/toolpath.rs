@@ -98,5 +98,7 @@ pub fn setup_from(start: &Value) -> Setup {
         macros: Default::default(),
         machine,
         spindle_reversible: start["config"]["spindle_reversible"].as_bool().unwrap_or(false),
+        // the journal doesn't record the rack's state
+        rack: None,
     }
 }

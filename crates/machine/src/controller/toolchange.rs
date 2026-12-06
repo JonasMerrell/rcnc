@@ -30,8 +30,27 @@ pub enum ToolChangeStage {
     /// The two readings on the setter disagreed: waiting for the operator to
     /// check things and measure again.
     Mismatch,
+    /// Tool rack: the tool measured well, but it has moved in its collet since its length was last
+    /// accepted: waiting for the operator to accept the new length or stop.
+    Slipped,
     /// Going back to where the tool change started.
     Returning,
+    /// Tool rack: putting the old tool into its pocket (reverse spin).
+    DroppingOff,
+    /// Tool rack: checking on the tool setter that the spindle is empty.
+    Checking,
+    /// Tool rack: threading the new tool's nut on and tightening it.
+    PickingUp,
+}
+
+/// A change made by the tool rack, for the UI.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AutoChangeView {
+    /// The tool put away, and the one fetched.
+    pub drop: Option<u32>,
+    pub pick: Option<u32>,
+    /// Drop-offs tried so far.
+    pub attempt: u32,
 }
 
 /// What the UI shows while a tool change runs.
@@ -51,6 +70,8 @@ pub struct ToolChangeView {
     /// Loading the touch probe: the checks its probing cycles need, all made here, so those
     /// cycles run straight on after the change. Continue waits until they're all done.
     pub checks: Option<ProbeChecksView>,
+    /// The tool rack is making this change by itself.
+    pub auto: Option<AutoChangeView>,
 }
 
 /// The touch probe's checks at its tool change.
@@ -93,10 +114,10 @@ pub(crate) struct ProbeChecks {
 
 pub(super) struct ToolChange {
     pub view: ToolChangeView,
-    start: Axes,
+    pub(super) start: Axes,
     /// Program Z offset when the change started, to keep the tip's work height on the way back.
-    z_offset: f64,
-    outputs: Outputs,
+    pub(super) z_offset: f64,
+    pub(super) outputs: Outputs,
 }
 
 impl Controller {
@@ -186,6 +207,7 @@ impl Controller {
                 problem: None,
                 measured_stickout: None,
                 checks,
+                auto: None,
             },
             start,
             z_offset: self.interp.program_offset()[2],
@@ -201,7 +223,7 @@ impl Controller {
         self.routine_step();
     }
 
-    fn stage(&mut self, stage: ToolChangeStage) {
+    pub(super) fn stage(&mut self, stage: ToolChangeStage) {
         if let Some(t) = &mut self.tool_change {
             t.view.stage = stage;
         }
@@ -210,7 +232,7 @@ impl Controller {
     /// The operator has loaded the tool, or checked things after readings that disagreed.
     pub(super) fn tool_change_continue(&mut self, measure: Option<bool>) {
         let Some(t) = &mut self.tool_change else { return };
-        if !self.routine_waiting || !matches!(t.view.stage, ToolChangeStage::Loading | ToolChangeStage::Mismatch) {
+        if !self.routine_waiting || !matches!(t.view.stage, ToolChangeStage::Loading | ToolChangeStage::Mismatch | ToolChangeStage::Slipped) {
             return;
         }
         #[cfg(test)]
@@ -257,13 +279,13 @@ impl Controller {
         }
     }
 
-    fn set_problem(&mut self, problem: Option<String>) {
+    pub(super) fn set_problem(&mut self, problem: Option<String>) {
         if let Some(t) = &mut self.tool_change {
             t.view.problem = problem;
         }
     }
 
-    fn tool_change_return(&mut self) -> Result<Vec<Step>, String> {
+    pub(super) fn tool_change_return(&mut self) -> Result<Vec<Step>, String> {
         let Some(t) = &self.tool_change else { return Ok(vec![]) };
         let (start, z_offset, outputs) = (t.start, t.z_offset, t.outputs.clone());
         let view = t.view.clone();
@@ -272,7 +294,17 @@ impl Controller {
             self.probe_runout = None;
         }
         self.loaded_tool = view.to;
-        self.info(format!("Tool {} loaded", view.to));
+        if view.auto.is_none() {
+            // changed by hand: the new tool is in the spindle, not in a pocket
+            self.atc.spindle_tool = view.to;
+            self.atc.spindle_empty = false;
+            self.atc.in_pocket.remove(&view.to);
+        }
+        if view.to == 0 {
+            self.info("The spindle is empty");
+        } else {
+            self.info(format!("Tool {} loaded", view.to));
+        }
         // the probe's checks, for its probing cycles up to the next tool change
         self.probe_checks = view.checks.as_ref().map(|k| ProbeChecks { vise: k.vise == Some(true), bore_stops: k.bore_stops.clone() });
         // The program carries on expecting the spindle as it was, whether or
@@ -329,9 +361,7 @@ impl Controller {
 
     /// The tool change routine ended; let the program carry on, or stop it.
     pub(super) fn end_tool_change(&mut self, result: &Result<(), String>) {
-        if self.tool_change.take().is_none() {
-            return;
-        }
+        let Some(change) = self.tool_change.take() else { return };
         // however it ended (a failed touch on the setter too): no coolant
         self.outputs.flood = false;
         self.outputs.mist = false;
@@ -342,7 +372,10 @@ impl Controller {
                 }
             }
             // Don't carry on cutting with an unmeasured tool or from the wrong place.
-            Err(e) => self.raise(format!("Tool change failed: {e}")),
+            Err(e) => {
+                let e = self.atc_failure_text(&change.view, e);
+                self.raise(format!("Tool change failed: {e}"))
+            }
         }
     }
 }
@@ -355,7 +388,7 @@ impl Controller {
 /// coolant on (`setter_coolant`) to wash chips off it; the coolant goes off at
 /// the touch, then the setter drains for `setter_drain` s before the slow
 /// touches. A touch probe's passes are all dry.
-fn measure_steps(c: &Controller) -> Vec<Step> {
+pub(super) fn measure_steps(c: &Controller) -> Vec<Step> {
     let s = c.config.probing.clone();
     let tool = c.tool_change.as_ref().map_or(c.loaded_tool, |t| t.view.to);
     let tc = &c.config.tool_change;
@@ -421,8 +454,7 @@ impl Controller {
     fn stickout_problem(&mut self, hit: f64) -> Option<String> {
         let to = self.tool_change.as_ref()?.view.to;
         self.last_setter_hit = Some((to, hit));
-        let k = self.config.tool_change.nut_face_z?;
-        let measured = k - hit;
+        let measured = self.stickout_at(hit)?;
         let expected = self.interp.tools.get(&to).map(|t| t.stickout).filter(|s| *s > 0.0);
         if let Some(t) = &mut self.tool_change {
             t.view.measured_stickout = Some(measured);
@@ -440,6 +472,34 @@ impl Controller {
         })
     }
 
+    /// The rack's longest tool below the nut (its setting).
+    pub(crate) fn longest_stickout(&self) -> f64 {
+        self.config.atc.max_stickout
+    }
+
+    /// The stick-out of a tool whose tip touched the setter at machine Z `hit`: how much higher that is than
+    /// the empty collet's touch. None until that is calibrated.
+    pub(crate) fn stickout_at(&self, hit: f64) -> Option<f64> {
+        self.config.tool_change.empty_touch_z.map(|empty| hit - empty)
+    }
+
+    /// The collet nut with an empty collet in it touched the setter at machine Z `hit`: every tool's
+    /// stick-out is measured from there. Refused when a tool measured before touched lower than that,
+    /// which an empty collet can't do: something is still in the collet.
+    pub(crate) fn calibrate_empty_touch(&mut self, hit: f64) -> Result<(), String> {
+        let lower = self.atc.setter_hit.iter().map(|(t, h)| (*t, *h)).chain(self.last_setter_hit).filter(|(_, h)| *h <= hit + 0.5).min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((t, h)) = lower {
+            return Err(format!(
+                "The setter was touched at machine Z{}, but T{t} touched it at Z{}: an empty collet touches lower than any tool. Is a tool still in the collet? Not calibrated.",
+                probing::fmt(hit),
+                probing::fmt(h)
+            ));
+        }
+        self.config.tool_change.empty_touch_z = Some(hit);
+        self.report(format!("Stick-out calibrated: the empty collet touches the setter at machine Z{}. Tools measured from now on report their true stick-out", probing::fmt(hit)));
+        Ok(())
+    }
+
     /// The tool last measured on the setter has exactly `stickout` mm out of the collet nut: calibrate the
     /// stick-out check from it.
     pub(super) fn calibrate_stickout(&mut self, stickout: f64) {
@@ -449,7 +509,8 @@ impl Controller {
         if !(stickout > 0.0) {
             return self.info("The stick-out must be more than zero");
         }
-        self.config.tool_change.nut_face_z = Some(hit + stickout);
+        // a tool touches the setter its stick-out higher than the empty collet does
+        self.config.tool_change.empty_touch_z = Some(hit - stickout);
         self.report(format!("Stick-out check calibrated from T{tool} at {stickout:.1} mm: tools measured from now on report their stick-out"));
     }
 }

@@ -305,6 +305,9 @@ pub enum ProbeJob {
     /// Touch the current tool off on the tool setter and set Z zero on the
     /// setter's reference with this index (table, vise).
     SetZ(usize),
+    /// Touch the collet nut with an empty collet in it on the tool setter: the zero every tool's stick-out
+    /// is measured from. Doesn't change Z zero.
+    EmptyCollet,
     /// Probe down to the surface (or touch plate) below.
     ZSurface,
     /// Probe an edge by moving along `axis` (0 = X, 1 = Y) in the given direction.
@@ -324,6 +327,7 @@ impl ProbeJob {
         match self {
             ProbeJob::ToolTouchOff => "Tool touch-off".into(),
             ProbeJob::SetZ(i) => format!("Set Z on reference {}", i + 1),
+            ProbeJob::EmptyCollet => "Empty collet touch".into(),
             ProbeJob::ZSurface => "Z surface".into(),
             ProbeJob::Edge { axis, positive } => format!("{}{} edge", ["X", "Y"][*axis], dir(*positive)),
             ProbeJob::Corner { x_positive, y_positive } => {
@@ -345,6 +349,12 @@ pub(crate) enum Step {
     MoveBy { axis: usize, by: f64, feed: f64, guarded: bool },
     /// Probe along one axis; an error if nothing is touched. `record` keeps the touch position.
     Probe { axis: usize, by: f64, feed: f64, record: bool },
+    /// Probe along one axis where touching nothing is an answer too: records the touch position, or
+    /// NaN if the move ended without one (the tool rack's "is the spindle empty" check).
+    Seek { axis: usize, by: f64, feed: f64 },
+    /// Move one axis to a machine position at exactly `feed`: not stopped by the probe input and not
+    /// slowed by the feed override (the tool rack's moves that follow a turning thread).
+    FeedTo { axis: usize, to: f64, feed: f64 },
     Then(Then),
     /// Wait this many seconds (spindle spin-up/down).
     Wait(f64),
@@ -494,6 +504,25 @@ pub(crate) fn build(job: ProbeJob, s: &ProbeSettings, start: [f64; 6]) -> Routin
                 // Tool changes from now on keep Z zero on this surface.
                 let s = c.use_z_reference(&r.name);
                 Ok(touch_off(c, &s, hit))
+            }));
+        }
+        ProbeJob::EmptyCollet => {
+            steps.extend(setter_approach(s));
+            let s2 = s.clone();
+            steps.push(then(move |c, _| {
+                // The setter's search distance is sized for tool tips; the empty collet sits up to the
+                // longest tool's stick-out lower than those.
+                let by = -(s2.setter.max_distance + c.longest_stickout() + 10.0);
+                let mut steps = vec![Step::Probe { axis: 2, by, feed: s2.fast_feed, record: false }, setter_back_off(&s2)];
+                steps.extend(setter_slow(&s2));
+                Ok(steps)
+            }));
+            let s2 = s.clone();
+            steps.push(then(move |c, hits| {
+                let hit = setter_reading(&s2, hits)?;
+                // (the slow touches end backed off the setter, so a refusal leaves it clear too)
+                c.calibrate_empty_touch(hit)?;
+                Ok(vec![Step::MoveTo { axis: 2, to: s2.setter.travel_z.max(hit), feed: s2.travel_feed, guarded: false }])
             }));
         }
         ProbeJob::ZSurface => {

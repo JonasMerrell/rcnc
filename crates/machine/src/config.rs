@@ -114,6 +114,8 @@ pub struct MachineConfig {
     pub monitor: MonitorSettings,
     /// What draws rcnc's window (applies the next time rcnc starts).
     pub renderer: Renderer,
+    /// Automatic tool change with a nut-spinner rack.
+    pub atc: crate::atc::AtcSettings,
 }
 
 /// What draws rcnc's window. The mill PC's Intel OpenGL driver crashed rcnc mid-cut (2026-12-03), so on
@@ -283,10 +285,11 @@ pub struct ToolChangeSettings {
     /// Seconds to wait after the coolant goes off before the slow touches, so the spray stops and the setter
     /// drains.
     pub setter_drain: f64,
-    /// Machine Z of the collet nut's face when a tool's tip touches the setter, less the tool's stick-out:
-    /// with it, measuring a tool gives its stick-out. None until calibrated with a tool whose stick-out
-    /// is known (Tools page).
-    pub nut_face_z: Option<f64>,
+    /// Machine Z at which the collet nut with an empty collet in it touches the tool setter. A tool's tip
+    /// touches that much higher than this as it sticks out, so measuring a tool gives its true stick-out.
+    /// None until calibrated: by touching the empty collet off (Tool rack page), or from a measured tool
+    /// whose stick-out is known (Tools page).
+    pub empty_touch_z: Option<f64>,
     /// How far the measured stick-out may be from the program's before the tool change stops, mm.
     pub stickout_tolerance: f64,
 }
@@ -309,7 +312,7 @@ impl Default for ToolChangeSettings {
             return_to_start: true,
             setter_coolant: true,
             setter_drain: 1.0,
-            nut_face_z: None,
+            empty_touch_z: None,
             stickout_tolerance: 1.5,
         }
     }
@@ -410,6 +413,7 @@ impl MachineConfig {
             wash_down: Default::default(),
             monitor: Default::default(),
             renderer: Renderer::Auto,
+            atc: Default::default(),
         }
     }
 
@@ -580,6 +584,7 @@ impl MachineConfig {
             let st = &p.setter;
             inside("tool setter", [st.x, st.y, st.travel_z.min(self.axes[2].soft_max)])?;
         }
+        self.atc.validate(self)?;
         Ok(())
     }
 
