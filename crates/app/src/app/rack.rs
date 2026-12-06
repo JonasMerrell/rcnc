@@ -55,8 +55,9 @@ impl App {
         // the pockets
         ui.add_space(4.0);
         let mut remove = None;
-        egui::Grid::new("rack-pockets").num_columns(8).spacing([10.0, 4.0]).show(ui, |ui| {
-            for h in ["Tool (T0: not used)", "Kind", "X", "Y", "Seat Z", "In its pocket", "", ""] {
+        let empty_touch = s.config.tool_change.empty_touch_z;
+        egui::Grid::new("rack-pockets").num_columns(9).spacing([10.0, 4.0]).show(ui, |ui| {
+            for h in ["Tool (T0: not used)", "Kind", "X", "Y", "Seat Z", "In its pocket", "Sticks out", "", ""] {
                 ui.label(RichText::new(h).color(MUTED));
             }
             ui.end_row();
@@ -77,6 +78,12 @@ impl App {
                 if ui.add_enabled(idle && !in_spindle, egui::Checkbox::new(&mut full, if in_spindle { "in the spindle" } else { "" })).changed() {
                     self.machine.send(Command::AtcSetPocket { tool: p.tool, full });
                 }
+                // measured at its last pickup, from the empty collet's touch
+                match (s.atc.setter_hit.get(&p.tool), empty_touch) {
+                    (Some(hit), Some(empty)) => ui.label(format!("{:.2} mm", hit - empty)).on_hover_text("Measured on the tool setter at this tool's last pickup, from where the empty collet touches"),
+                    (Some(_), None) => ui.label(RichText::new("not calibrated").color(MUTED)).on_hover_text("Touch the empty collet off on the setter (below) to see each tool's stick-out"),
+                    (None, _) => ui.label(RichText::new("not measured").color(MUTED)),
+                };
                 if ui
                     .add_enabled(idle, Button::new("Teach here"))
                     .on_hover_text("With a nut screwed fully onto the spindle by hand, jog it down into this pocket until the nut just rests on the pocket's floor, then press this: X, Y and the seat Z are taken from where the spindle is")
@@ -134,7 +141,20 @@ impl App {
                 changed |= labelled(ui, "Feed under the lid", &mut a.lid_feed, 10.0, " mm/min");
                 changed |= labelled(ui, "Feed down over a pocket", &mut a.approach_feed, 10.0, " mm/min");
                 changed |= labelled(ui, "Empty check: search below the pickup touch", &mut a.empty_check_depth, 0.1, " mm");
-                changed |= labelled(ui, "Report a length change over", &mut a.length_change_warning, 0.05, " mm");
+                changed |= labelled(ui, "Stop when a tool has moved in its collet by over", &mut a.slip_limit, 0.05, " mm");
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(idle && !s.probe_active, Button::new("Touch the empty collet off on the setter"))
+                    .on_hover_text("With a collet nut and an EMPTY collet screwed on by hand, this touches it on the tool setter (twice, like a tool) and remembers where. Every tool measured after that reports its true stick-out. Z zero is not changed.")
+                    .clicked()
+                {
+                    self.machine.send(Command::Probe(machine::ProbeJob::EmptyCollet));
+                }
+                match empty_touch {
+                    Some(z) => ui.label(RichText::new(format!("Empty collet touches at machine Z{z:.3}")).size(12.0).color(MUTED)),
+                    None => ui.label(RichText::new("Stick-out is not calibrated yet").size(12.0).color(AMBER)),
+                };
             });
             changed |= ui.checkbox(&mut a.verify_dropoff, "Check on the tool setter that the spindle is empty after a drop-off").changed();
             ui.horizontal(|ui| {

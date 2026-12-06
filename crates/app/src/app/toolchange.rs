@@ -33,7 +33,7 @@ impl App {
             .frame(
                 egui::Frame::window(&ctx.style())
                     .fill(PANEL)
-                    .stroke(Stroke::new(2.0_f32, if tc.stage == ToolChangeStage::Mismatch { RED } else { ACCENT }))
+                    .stroke(Stroke::new(2.0_f32, if matches!(tc.stage, ToolChangeStage::Mismatch | ToolChangeStage::Slipped) { RED } else { ACCENT }))
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(Margin::same(24)),
             )
@@ -97,7 +97,7 @@ impl App {
         let order = |s: ToolChangeStage| match s {
             ToolChangeStage::Moving => 0,
             ToolChangeStage::Loading | ToolChangeStage::DroppingOff | ToolChangeStage::Checking | ToolChangeStage::PickingUp => 1,
-            ToolChangeStage::Measuring | ToolChangeStage::Mismatch => 2,
+            ToolChangeStage::Measuring | ToolChangeStage::Mismatch | ToolChangeStage::Slipped => 2,
             ToolChangeStage::Returning => 3,
         };
         let now = order(tc.stage);
@@ -112,7 +112,7 @@ impl App {
                     ToolChangeStage::DroppingOff => 1,
                     ToolChangeStage::Checking => 2,
                     ToolChangeStage::PickingUp | ToolChangeStage::Loading => 3,
-                    ToolChangeStage::Measuring | ToolChangeStage::Mismatch => 4,
+                    ToolChangeStage::Measuring | ToolChangeStage::Mismatch | ToolChangeStage::Slipped => 4,
                     ToolChangeStage::Returning => 5,
                 };
                 let mut row = |i: i32, text: String, on: bool| rows.push((i.cmp(&at), text, on));
@@ -182,6 +182,19 @@ impl App {
                 notice(ui, RED, problem, "The new length hasn't been used. Fix what's wrong, then measure again.");
                 ui.add_space(14.0);
                 if ui.add(huge_button("Measure again", AMBER).min_size(wide)).clicked() {
+                    self.machine.send(Command::ToolChangeContinue { measure: None });
+                }
+                ui.label(RichText::new("Cycle Start does the same.").size(14.0).color(MUTED));
+                ui.add_space(8.0);
+                if ui.add(cancel_button().min_size(Vec2::new(180.0, 44.0))).clicked() {
+                    self.machine.send(Command::Stop);
+                }
+            }
+            ToolChangeStage::Slipped => {
+                let problem = tc.problem.as_deref().unwrap_or("The tool has moved in its collet.");
+                notice(ui, RED, problem, "The tool is in the spindle and measured. Nothing moves until you choose.");
+                ui.add_space(14.0);
+                if ui.add(huge_button("Accept the new length", AMBER).min_size(wide)).clicked() {
                     self.machine.send(Command::ToolChangeContinue { measure: None });
                 }
                 ui.label(RichText::new("Cycle Start does the same.").size(14.0).color(MUTED));

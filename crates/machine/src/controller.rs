@@ -3939,7 +3939,7 @@ mod tests {
             let (mut c, clock) = probing_setup_with(|_| {});
             let mut config = MachineConfig::dmc2();
             config.probing.setter = crate::probing::ToolSetter { x: 50.0, y: 50.0, travel_z: 120.0, offset: 13.31, reference: String::new(), ..Default::default() };
-            config.tool_change = crate::config::ToolChangeSettings { x: 10.0, y: Some(20.0), z: 120.0, centre_x: false, nut_face_z: nut_face, ..Default::default() };
+            config.tool_change = crate::config::ToolChangeSettings { x: 10.0, y: Some(20.0), z: 120.0, centre_x: false, empty_touch_z: nut_face, ..Default::default() };
             c.handle(Command::SetConfig(Box::new(config)));
             c.homed = [true; 6];
             c.handle(Command::Mdi("G53 G0 X130 Y130 Z110".into()));
@@ -3967,17 +3967,17 @@ mod tests {
         assert_eq!(s.last_measured_tool, Some(3));
         // say T3 really sticks out 24: the setter (sim table) touched at machine Z30
         c.handle(Command::CalibrateStickout { stickout: 24.0 });
-        assert!(close(c.snapshot().config.tool_change.nut_face_z.unwrap(), 54.0), "{:?}", c.snapshot().config.tool_change.nut_face_z);
+        assert!(close(c.snapshot().config.tool_change.empty_touch_z.unwrap(), 6.0), "{:?}", c.snapshot().config.tool_change.empty_touch_z);
 
-        // calibrated as if the nut face were 3 mm lower: T3 measures 21, 3 off the program's 24
-        let (c, _) = run(Some(51.0));
+        // calibrated as if the empty collet touched 3 mm higher: T3 measures 21, 3 off the program's 24
+        let (c, _) = run(Some(9.0));
         let s = c.snapshot();
         let t = s.tool_change.clone().expect("the change waits");
         assert_eq!(t.stage, ToolChangeStage::Mismatch);
         assert!(close(t.measured_stickout.unwrap(), 21.0), "{t:?}");
         assert!(t.problem.as_ref().unwrap().contains("sticks out 21.0 mm, the program expects 24.0"), "{:?}", t.problem);
         // within the tolerance: carries on
-        let (c, _) = run(Some(55.0));
+        let (c, _) = run(Some(5.0));
         let s = c.snapshot();
         assert!(s.log.iter().any(|l| l.contains("T3 stick-out measured 25.0 mm (program expects 24.0)")), "{:?}", s.log);
         assert!(s.log.iter().any(|l| l.contains("Program finished")), "{:?}", s.log);

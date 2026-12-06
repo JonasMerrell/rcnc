@@ -142,8 +142,9 @@ pub struct AtcSettings {
     pub empty_check_depth: f64,
     /// Drop-offs tried again when the check still finds the tool.
     pub retries: u32,
-    /// A tool whose length differs this much from its last pickup is reported (mm).
-    pub length_change_warning: f64,
+    /// A tool picked up and measured this much longer or shorter than the length last accepted for it has
+    /// moved in its collet: the change stops until the operator accepts the new length (mm).
+    pub slip_limit: f64,
     /// Stop a change if the spindle is not heard near the commanded speed just before a release or
     /// a tap (needs the vibration transducer to hear ~1500 rpm: off until that is confirmed).
     pub heard_rpm_check: bool,
@@ -190,7 +191,7 @@ impl Default for AtcSettings {
             verify_dropoff: true,
             empty_check_depth: 4.0,
             retries: 1,
-            length_change_warning: 1.0,
+            slip_limit: 0.3,
             heard_rpm_check: false,
         }
     }
@@ -378,6 +379,10 @@ pub struct AtcState {
     pub in_pocket: BTreeSet<u32>,
     /// Machine Z each tool's tip touched the setter at, at its last pickup.
     pub setter_hit: BTreeMap<u32, f64>,
+    /// Machine Z each tool's tip touched the setter at when its length was last accepted (its first
+    /// pickup, or the operator's OK after it moved): what later pickups are compared with, so a slow
+    /// creep adds up instead of hiding inside each pickup's own small change.
+    pub length_ref: BTreeMap<u32, f64>,
 }
 
 /// What M6 does with the rack.

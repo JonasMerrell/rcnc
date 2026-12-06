@@ -273,7 +273,7 @@ impl Controller {
         // Search down to a little below where this tool's tip touched at its pickup; without that,
         // to just above where the nut's face would meet the setter.
         let reference = self.atc.setter_hit.get(&tool).copied();
-        let floor = match (reference, self.config.tool_change.nut_face_z) {
+        let floor = match (reference, self.config.tool_change.empty_touch_z) {
             (Some(hit), Some(face)) => (hit - s.empty_check_depth).max(face + 1.0),
             (Some(hit), None) => hit - s.empty_check_depth,
             (None, Some(face)) => face + 1.0,
@@ -384,7 +384,7 @@ impl Controller {
             let measure = c.tool_change.as_ref().is_some_and(|t| t.view.measure);
             if !measure {
                 // nothing checks that the nut threaded on
-                c.atc_picked(tool, None);
+                let _ = c.atc_picked(tool, None);
                 c.info(format!("Tool rack: T{tool} picked up but not measured: nothing has checked that it is in the spindle"));
                 return Ok(vec![]);
             }
@@ -392,36 +392,55 @@ impl Controller {
             let mut steps = measure_steps(c);
             steps.push(then(move |c, _| {
                 let hit = c.setter_hit;
-                c.atc_picked(tool, hit);
-                Ok(vec![])
+                Ok(c.atc_picked(tool, hit))
             }));
             Ok(steps)
         }));
         steps
     }
 
-    /// T`tool` is in the spindle: found on the setter at machine Z `hit`, if it was measured.
-    fn atc_picked(&mut self, tool: u32, hit: Option<f64>) {
+    /// T`tool` is in the spindle: found on the setter at machine Z `hit`, if it was measured. Its length is
+    /// compared with the one last accepted for it; when it has moved in its collet by more than the limit,
+    /// the steps returned wait for the operator before the change carries on.
+    fn atc_picked(&mut self, tool: u32, hit: Option<f64>) -> Vec<Step> {
         self.atc.in_pocket.remove(&tool);
         self.atc.spindle_tool = tool;
         self.atc.spindle_empty = false;
-        if let Some(hit) = hit {
-            if let Some(before) = self.atc.setter_hit.insert(tool, hit) {
-                let d = hit - before;
-                if d.abs() > self.config.atc.length_change_warning {
-                    self.info(format!(
-                        "Tool rack: T{tool} is {} mm {} than at its last pickup: check it hasn't slipped in its collet or been swapped",
-                        fmt(d.abs()),
-                        if d < 0.0 { "longer" } else { "shorter" }
-                    ));
-                } else {
-                    self.info(format!("Tool rack: T{tool} measured; {} mm {} than at its last pickup", fmt(d.abs()), if d < 0.0 { "longer" } else { "shorter" }));
-                }
-            }
-        }
         if tool == self.config.probing.probe_tool && tool != 0 {
             self.info("Tool rack: the touch probe was clamped afresh: its ball's offset from the spindle axis has changed; calibrate the probe (or let the next probing cycle measure its runout) before precise probing");
         }
+        let Some(hit) = hit else { return vec![] };
+        self.atc.setter_hit.insert(tool, hit);
+        let sticks = self.stickout_at(hit).map(|s| format!(", sticks out {} mm", fmt(s))).unwrap_or_default();
+        let Some(accepted) = self.atc.length_ref.get(&tool).copied() else {
+            self.atc.length_ref.insert(tool, hit);
+            self.info(format!("Tool rack: T{tool} measured for the first time here{sticks}: later pickups are compared with this length"));
+            return vec![];
+        };
+        // a longer tool touches the setter with the spindle higher
+        let d = hit - accepted;
+        let how = format!("{} mm {}", fmt(d.abs()), if d > 0.0 { "longer" } else { "shorter" });
+        let limit = self.config.atc.slip_limit;
+        if d.abs() <= limit {
+            self.info(format!("Tool rack: T{tool} measured{sticks}; {how} than the length accepted for it"));
+            return vec![];
+        }
+        let e = format!(
+            "T{tool} is {how} than the length accepted for it (limit {} mm){sticks}: it has moved in its collet, or was changed. Z zero already uses the new length. Check the tool, then accept the new length to carry on, or stop.",
+            fmt(limit)
+        );
+        self.info(format!("Tool rack paused: {e}"));
+        self.stage(ToolChangeStage::Slipped);
+        self.set_problem(Some(e));
+        vec![
+            Step::Operator,
+            then(move |c, _| {
+                c.set_problem(None);
+                c.atc.length_ref.insert(tool, hit);
+                c.info(format!("Tool rack: T{tool}'s new length accepted"));
+                Ok(vec![])
+            }),
+        ]
     }
 
     /// The operator says what is in the spindle.
@@ -836,5 +855,63 @@ mod tests {
         assert_eq!(s.atc.in_pocket.iter().copied().collect::<Vec<_>>(), [1]);
         assert!(s.atc.setter_hit.contains_key(&2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tool_that_moved_in_its_collet_stops_the_change() {
+        let (mut c, clock, rack) = setup(&[(1, 5.0), (2, 12.0)], None, |_| {});
+        run_program(&mut c, &clock, "T1 M6\nT2 M6\nM30");
+        assert!(logged(&c, "T1 measured for the first time here"), "{:?}", c.snapshot().log);
+        // parked, T1 slips half a millimetre up into its collet
+        {
+            let mut r = rack.lock().unwrap();
+            let t = r.pockets.iter_mut().filter_map(|p| p.tool.as_mut()).find(|t| t.number == 1).expect("T1 is in its pocket");
+            t.length -= 100;
+        }
+        let slipped = |c: &Controller| c.snapshot().tool_change.as_ref().is_some_and(|t| t.stage == ToolChangeStage::Slipped);
+        c.handle(Command::Load { name: "t".into(), text: "T1 M6\nM30".into() });
+        c.handle(Command::CycleStart);
+        run(&mut c, &clock, 900.0, |c| (slipped(c) && c.routine_waiting) || matches!(c.mode(), Mode::Idle | Mode::Alarm));
+        let s = c.snapshot();
+        let t = s.tool_change.clone().expect("the change waits for the operator");
+        assert_eq!(t.stage, ToolChangeStage::Slipped, "{:?}", s.log);
+        assert!(t.problem.as_ref().unwrap().contains("T1 is 0.500 mm shorter than the length accepted for it"), "{:?}", t.problem);
+        // the tool is in the spindle, and its old length is still the accepted one
+        assert_eq!(s.atc.spindle_tool, 1);
+        let before = s.atc.length_ref[&1];
+        c.handle(Command::ToolChangeContinue { measure: None });
+        run(&mut c, &clock, 900.0, |c| matches!(c.mode(), Mode::Idle | Mode::Alarm));
+        let s = c.snapshot();
+        assert!(logged(&c, "T1's new length accepted") && logged(&c, "Program finished"), "{:?}", s.log);
+        assert!((s.atc.length_ref[&1] - (before - 0.5)).abs() < 0.02, "{:?}", s.atc.length_ref);
+
+        // at the accepted length again: no stop
+        run_program(&mut c, &clock, "T2 M6\nT1 M6\nM30");
+        assert!(logged(&c, "than the length accepted for it") && c.mode() == Mode::Idle, "{:?}", c.snapshot().log);
+        assert!(rack.lock().unwrap().crashes.is_empty());
+    }
+
+    #[test]
+    fn the_empty_collet_touch_gives_each_tool_its_true_stickout() {
+        use crate::probing::ProbeJob;
+        // a nut with an empty collet, screwed on by hand: the simulator's "tool" of no length
+        let (mut c, clock, rack) = setup(&[(1, 5.0), (2, 12.0)], Some((50, 0.0)), |_| {});
+        c.handle(Command::Probe(ProbeJob::EmptyCollet));
+        run(&mut c, &clock, 300.0, |c| c.mode() == Mode::Idle);
+        // taken off again by hand
+        rack.lock().unwrap().held = None;
+        c.handle(Command::AtcSetSpindle { tool: 0, empty: true });
+        let empty = c.snapshot().config.tool_change.empty_touch_z.unwrap_or_else(|| panic!("{:?}", c.snapshot().log));
+        assert!(logged(&c, "Stick-out calibrated"), "{:?}", c.snapshot().log);
+        run_program(&mut c, &clock, "T1 M6\nT2 M6\nM30");
+        let s = c.snapshot();
+        assert!(logged(&c, "T1 measured for the first time here, sticks out 5.0"), "{:?}", s.log);
+        assert!((s.atc.setter_hit[&2] - empty - 12.0).abs() < 0.02, "{:?} {empty}", s.atc.setter_hit);
+
+        // with T2 in the spindle the same touch is refused: nothing empty touches as high as a tool did
+        c.handle(Command::Probe(ProbeJob::EmptyCollet));
+        run(&mut c, &clock, 300.0, |c| !matches!(c.mode(), Mode::Probing));
+        assert!(logged(&c, "Is a tool still in the collet?"), "{:?}", c.snapshot().log);
+        assert_eq!(c.snapshot().config.tool_change.empty_touch_z, Some(empty));
     }
 }

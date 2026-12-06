@@ -126,7 +126,7 @@ Wiring and settings, in this order. Nothing here should be done with tools in th
 | `verify_dropoff` | true | The empty check after a drop-off. |
 | `empty_check_depth` | 4 | That check searches this far below the tool's pickup touch. |
 | `retries` | 1 | Drop-offs tried again. |
-| `length_change_warning` | 1 | A tool this much longer or shorter than at its last pickup is reported. |
+| `slip_limit` | 0.3 | A tool measured this much longer or shorter than the length last accepted for it has moved in its collet: the change stops until the operator accepts the new length. |
 | `heard_rpm_check` | false | Stop a change if the transducer hears the spindle more than 40 % off the asked speed just before a hit. **Untried**: whether the transducer can hear ~1500 rpm is not known. |
 
 What rcnc remembers (state.json, `atc`): the tool in the spindle, which tools are in their pockets,
@@ -149,3 +149,16 @@ tool was moved by hand while rcnc was closed.
 - Reverse over the VFD's RS-485 link.
 - Stall detection from VFD current (the amps register is still unconfirmed).
 - Measuring a tool before it is put away, to catch pull-out during the cut.
+
+## Stick-out and tools that move in their collet
+
+- **True stick-out.** Screw a nut with an empty collet on by hand (never tighten an empty collet) and press
+  "Touch the empty collet off on the setter" (Tool rack page, Rack travel and checks). rcnc remembers where it
+  touched (`tool_change.empty_touch_z`). A tool's tip touches the setter its stick-out higher than that, so every
+  tool measured afterwards reports its true stick-out; the pockets table shows it for each tool. The touch is
+  refused if any tool measured before touched lower than this one: something is still in the collet. Z zero
+  is not changed. The same value can still be set from a measured tool whose stick-out is known (Tools page).
+- **A tool that moved.** The first time a tool is picked up and measured, its length is accepted. Each later
+  pickup is compared with that accepted length, not with the pickup before, so a slow creep adds up. Over
+  `slip_limit` the change stops with the tool in the spindle (Z zero already uses the new length): "Accept the
+  new length" makes it the reference and carries on; Stop ends the program.
