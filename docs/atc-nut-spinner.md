@@ -9,8 +9,9 @@ test pocket on 2026-11-27 and 28 (test programs 7 and 10 in `~/dmc2/atc-rapid/pr
 torque was measured there, and the real rack with aluminium lock rings has not been run yet.
 
 `M6 Tn` uses the rack when the tool in the spindle and the wanted tool both have a pocket (or the
-spindle is empty). Any other change is the guided change by hand, as before. `M6 T0` puts the tool
-away and leaves the spindle empty.
+spindle is empty). Between a rack tool and a tool with no pocket (the touch probe, usually) the change
+is **part by hand, part by the rack** (below). Any other change is the guided change by hand, as before.
+`M6 T0` puts the tool away and leaves the spindle empty.
 
 ## What rcnc does at a change
 
@@ -42,6 +43,48 @@ Feed Hold or Stop during a change stops it where it is (spindle off, no lift): t
 on. Treat that like a failed change.
 
 The thread-following moves keep their feed whatever the feed override says. The other moves obey it.
+
+## Changes part by hand: a tool with no pocket
+
+With **M6 changes tools in the rack by itself** on, a change between a tool that has a pocket and one
+that has none is split: the rack does its half, and you do the other at the guided change position.
+
+**Out by hand, then the rack** (e.g. the probe T99 in the spindle, `T5 M6`):
+
+1. Spindle and coolant off, Z up, the bed back to the guided change position (as the guided change).
+2. rcnc waits: **take T99 out with its collet and nut, leaving the spindle EMPTY**, then Continue (or
+   Cycle Start).
+3. **Empty check** on the tool setter: a search down to 1 mm below where the nut's face touches with an
+   empty collet (the stick-out calibration), so a nut left on the spindle is found as well as a tool.
+   Anything touched stops the change with the alarm "Something is still on the spindle", Z up, before
+   the rack is approached: threading a nut onto a nut would crash. Without the stick-out calibration the
+   search only goes to a little below where T99 last touched the setter, which finds the probe but not a
+   bare nut (rcnc says so); with neither, or with the empty check switched off, nothing is checked.
+   A probe that was not taken out is touched on the setter like at its own measurement, nothing harder.
+4. The rack picks T5 up and measures it, as any rack change.
+
+**The rack, then in by hand** (e.g. T5 in the spindle, `T99 M6`):
+
+1. The rack puts T5 away and runs the empty check, as any rack change.
+2. Z up (no lower than the rack's clearance height), the bed back to the guided change position.
+3. rcnc waits: **put T99 in**, with the probe's checks of its guided change (tap the stylus, the bores,
+   the vise), then Continue.
+4. From here it is the guided change: the tool is measured on the setter if **Measure** is ticked (the
+   probe dry, slowly, as at its guided change: Find stock refuses a probe that hasn't been), and the
+   spindle stays off with the probe in. The probe is **never spun** and is not measured as a rack tool
+   (no pickup length or slip check for a tool with no pocket). T0 is never measured.
+
+Neither half runs if it would be refused or isn't safe: a tool with a pocket that is marked *not in its
+pocket* is still loaded wholly by hand, as is any change while rcnc doesn't know what is in the spindle,
+and a rack tool whose pocket is marked full can't be put away, so that change is by hand too.
+
+**Stop / Cancel at the prompt** ends the change there: rcnc then says it **doesn't know what is in the
+spindle** (you may have taken the old tool out, or put the new one in, already), as after a failed
+change; say what is in it under Tools > Tool rack before the next change. Feed Hold at the prompt does
+nothing (nothing is moving); during the moves it stops the change like any other.
+
+The tool change window marks each step **BY HAND** or **RACK**; the Tools page lists a program's changes
+as by the rack, part by hand, or by hand, and the backplot draws the rack's half of a mixed change.
 
 ## Before first use
 
@@ -82,7 +125,7 @@ Wiring and settings, in this order. Nothing here should be done with tools in th
 ## First-run checklist
 
 1. `--sim --sim-rack` on the PC first: run the job; the Tools page shows which changes the rack
-   makes and which are by hand, and the backplot draws the rack's moves.
+   makes, which are part by hand and which are by hand, and the backplot draws the rack's moves.
 2. On the mill, rack empty, spindle empty, feed override low: MDI `T1 M6` with T1 marked *in its
    pocket* but the pocket really empty. Watch the whole path with a hand on Stop. It ends with
    the alarm "No tool was found on the setter": correct. Check the spindle nose came down centred
@@ -100,7 +143,7 @@ Wiring and settings, in this order. Nothing here should be done with tools in th
 
 | Setting | Default | What it does |
 |---|---|---|
-| `enabled` | false | M6 uses the rack. |
+| `enabled` | false | M6 uses the rack, and does the rack's half of a change to or from a tool with no pocket. |
 | `pockets[]` `tool`, `x`, `y`, `seat_z`, `kind` | none | One row per pocket. `seat_z`: spindle Z with a fully screwed-on nut resting on the pocket floor. `kind`: `Tool` or `Probe`. |
 | `clearance_z` | 0 | Travel height to, from and along the rack. Z is raised to it, never lowered. |
 | `max_stickout` | 35 | Longest tool below the nut, for the clearance check (65 with the probe tower). |
@@ -123,7 +166,7 @@ Wiring and settings, in this order. Nothing here should be done with tools in th
 | `unload_dwell` | 0.4 s | Wait at the bottom of the release plunge. |
 | `spin_up`, `spin_down` | 2, 3 s | Waits for the drive to reach a change speed and to stop. |
 | `max_rpm` | 3500 | No change speed above this is accepted. |
-| `verify_dropoff` | true | The empty check after a drop-off. |
+| `verify_dropoff` | true | The empty check after a drop-off, and after a tool with no pocket is taken out by hand. |
 | `empty_check_depth` | 4 | That check searches this far below the tool's pickup touch. |
 | `retries` | 1 | Drop-offs tried again. |
 | `slip_limit` | 0.3 | A tool measured this much longer or shorter than the length last accepted for it has moved in its collet: the change stops until the operator accepts the new length. |

@@ -23,8 +23,10 @@ pub struct Toolpath {
     pub rapid_length: f64,
     /// The program's operations, with each one's tool, work offset and estimated time.
     pub ops: Vec<machine::runfrom::ProgramOp>,
-    /// Tool changes the rack makes by itself, and the ones left to do by hand (line, tool, why).
+    /// Tool changes the rack makes by itself, the ones made part by hand and part by the rack (line,
+    /// tool, what is done how), and the ones left to do by hand (line, tool, why).
     pub rack_changes: usize,
+    pub mixed_changes: Vec<(usize, u32, String)>,
     pub hand_changes: Vec<(usize, u32, String)>,
 }
 
@@ -102,46 +104,37 @@ impl Toolpath {
                     if *tool != 0 && *tool == r.loaded {
                         continue;
                     }
-                    match decide(&r.settings, &r.state, r.loaded, *tool) {
-                        Decision::Auto { drop, pick } => {
-                            let start = [pos[0], pos[1], pos[2]];
-                            let mut from = start;
-                            for m in plan(&r.settings, drop, pick, start, r.travel_feed) {
-                                let (mut a, mut b) = (pos, pos);
-                                a[..3].copy_from_slice(&from);
-                                b[..3].copy_from_slice(&m.to);
-                                rack_segs.push(PathSeg { a: work(&a), b: work(&b), rapid: false, line: step.line });
-                                from = m.to;
-                            }
-                            // and back over where it started, still up
-                            let mut a = pos;
-                            a[..3].copy_from_slice(&from);
-                            let mut b = pos;
-                            b[2] = from[2];
-                            rack_segs.push(PathSeg { a: work(&a), b: work(&b), rapid: false, line: step.line });
-                            if let Some(t) = drop {
-                                r.state.in_pocket.insert(t);
-                            }
-                            if let Some(t) = pick {
-                                r.state.in_pocket.remove(&t);
-                            }
-                            r.loaded = pick.unwrap_or(0);
-                            r.state.spindle_empty = pick.is_none();
-                            path.rack_changes += 1;
-                        }
-                        Decision::Manual(why) => {
-                            path.hand_changes.push((step.line, *tool, why.unwrap_or_default()));
-                            r.loaded = *tool;
-                            r.state.spindle_empty = false;
-                            r.state.in_pocket.remove(tool);
-                        }
-                        Decision::Refuse(why) => {
-                            path.error = Some(format!("line {}: tool change to T{tool}: {why}", step.line + 1));
-                        }
-                    }
-                    if path.error.is_some() {
+                    let d = decide(&r.settings, &r.state, r.loaded, *tool);
+                    if let Decision::Refuse(why) = &d {
+                        path.error = Some(format!("line {}: tool change to T{tool}: {why}", step.line + 1));
                         break;
                     }
+                    let (drop, pick) = d.rack_part();
+                    if drop.is_some() || pick.is_some() {
+                        // the rack's part of the change (a hand part is at the change position, not drawn)
+                        let start = [pos[0], pos[1], pos[2]];
+                        let mut from = start;
+                        for m in plan(&r.settings, drop, pick, start, r.travel_feed) {
+                            let (mut a, mut b) = (pos, pos);
+                            a[..3].copy_from_slice(&from);
+                            b[..3].copy_from_slice(&m.to);
+                            rack_segs.push(PathSeg { a: work(&a), b: work(&b), rapid: false, line: step.line });
+                            from = m.to;
+                        }
+                        // and back over where it started, still up
+                        let mut a = pos;
+                        a[..3].copy_from_slice(&from);
+                        let mut b = pos;
+                        b[2] = from[2];
+                        rack_segs.push(PathSeg { a: work(&a), b: work(&b), rapid: false, line: step.line });
+                    }
+                    match &d {
+                        Decision::Auto { .. } => path.rack_changes += 1,
+                        Decision::HandOut { .. } | Decision::HandIn { .. } => path.mixed_changes.push((step.line, *tool, d.mixed_text().unwrap_or_default())),
+                        Decision::Manual(why) => path.hand_changes.push((step.line, *tool, why.clone().unwrap_or_default())),
+                        Decision::Refuse(_) => {}
+                    }
+                    d.follow(&mut r.state, &mut r.loaded, *tool);
                 }
                 let rapid = matches!(op, Op::Rapid { .. });
                 let moves = match op {
@@ -611,9 +604,12 @@ mod tests {
         let setup = rack_setup();
         let path = Toolpath::build("G53 G0 X10 Y300 Z-20\nT1 M6\nG53 G1 X20 F500\nT2 M6\nG53 G1 X30\nT7 M6\nG53 G1 X40\nT1 M6\nM30", &setup);
         assert_eq!(path.error, None);
-        // T1 out, T1 away + T2 out; then T7 by hand (no pocket), and T1 by hand because T7 has no pocket to go to
+        // T1 out, T1 away + T2 out; then T2 into the rack and T7 in by hand (no pocket), then T7 out by
+        // hand and T1 from the rack
         assert_eq!(path.rack_changes, 2);
-        assert_eq!(path.hand_changes.iter().map(|h| (h.0, h.1)).collect::<Vec<_>>(), [(5, 7), (7, 1)]);
+        assert_eq!(path.mixed_changes.iter().map(|h| (h.0, h.1)).collect::<Vec<_>>(), [(5, 7), (7, 1)]);
+        assert_eq!(path.mixed_changes[0].2, "T2 into the rack, then T7 in by hand");
+        assert!(path.hand_changes.is_empty());
         // the rack's moves are drawn: down to 3 mm below pocket 1's seat (-83) and pocket 2's
         let at = |x: f64, z: f64| path.segs.iter().any(|s| (s.b[0] - x).abs() < 1e-6 && (s.b[2] - z).abs() < 1e-6);
         assert!(at(100.0, -83.0) && at(140.0, -83.0));

@@ -390,6 +390,12 @@ pub struct AtcState {
 pub enum Decision {
     /// Put `drop` away (if any), then fetch `pick` (if any).
     Auto { drop: Option<u32>, pick: Option<u32> },
+    /// The tool in the spindle (`out`) has no pocket: the operator takes it out at the change
+    /// position, leaving the spindle empty, then the rack fetches `pick`.
+    HandOut { out: u32, pick: u32 },
+    /// The wanted tool (`load`) has no pocket: the rack puts `drop` away, then the operator puts
+    /// `load` in at the change position.
+    HandIn { drop: u32, load: u32 },
     /// Change by hand as before; why, if it's worth saying.
     Manual(Option<String>),
     /// Nothing can be done safely.
@@ -397,6 +403,11 @@ pub enum Decision {
 }
 
 /// Decide how to change from the tool in the spindle (`loaded`, 0: not known) to `to` (0: none).
+///
+/// A tool without a pocket (the touch probe, say) is changed half by hand, half by the rack: going
+/// from it to a tool in the rack, the operator takes it out and the rack fetches the next one
+/// ([`Decision::HandOut`]); going from a rack tool to it, the rack puts its tool away and the operator
+/// puts it in ([`Decision::HandIn`]).
 pub fn decide(s: &AtcSettings, state: &AtcState, loaded: u32, to: u32) -> Decision {
     if !s.enabled {
         return Decision::Manual(None);
@@ -413,7 +424,14 @@ pub fn decide(s: &AtcSettings, state: &AtcState, loaded: u32, to: u32) -> Decisi
         };
     }
     let Some(_) = want else {
-        return Decision::Manual(Some(format!("T{to} has no pocket in the rack: change by hand")));
+        // the rack can still put away the tool in the spindle, if that one has a pocket
+        return match have {
+            Some(_) if loaded != 0 && state.in_pocket.contains(&loaded) => Decision::Manual(Some(format!(
+                "T{to} has no pocket, and T{loaded} (in the spindle) has its pocket marked full so the rack can't put it away: change by hand"
+            ))),
+            Some(_) if loaded != 0 => Decision::HandIn { drop: loaded, load: to },
+            _ => Decision::Manual(Some(format!("T{to} has no pocket in the rack: change by hand"))),
+        };
     };
     if !state.in_pocket.contains(&to) {
         return Decision::Manual(Some(format!("T{to} is not in its pocket (the rack has it marked empty): load it by hand, or correct the rack on the Tools page")));
@@ -425,11 +443,66 @@ pub fn decide(s: &AtcSettings, state: &AtcState, loaded: u32, to: u32) -> Decisi
         return Decision::Manual(Some("rcnc doesn't know what is in the spindle: change by hand this once, or say what's in it on the Tools page".into()));
     }
     match have {
-        None => Decision::Manual(Some(format!("T{loaded} (in the spindle) has no pocket: change by hand"))),
+        None => Decision::HandOut { out: loaded, pick: to },
         Some(_) if state.in_pocket.contains(&loaded) => Decision::Refuse(format!(
             "T{loaded} is in the spindle but its pocket is marked full; correct the rack on the Tools page before changing tools"
         )),
         Some(_) => Decision::Auto { drop: Some(loaded), pick: Some(to) },
+    }
+}
+
+impl Decision {
+    /// What the rack and rcnc's picture of it look like after this change to `to` (a check before a
+    /// program starts, or the preview): `loaded` becomes the tool in the spindle.
+    pub fn follow(&self, state: &mut AtcState, loaded: &mut u32, to: u32) {
+        match *self {
+            Decision::Auto { drop, pick } => {
+                if let Some(t) = drop {
+                    state.in_pocket.insert(t);
+                }
+                if let Some(t) = pick {
+                    state.in_pocket.remove(&t);
+                }
+                *loaded = pick.unwrap_or(0);
+                state.spindle_empty = pick.is_none();
+            }
+            Decision::HandOut { pick, .. } => {
+                state.in_pocket.remove(&pick);
+                *loaded = pick;
+                state.spindle_empty = false;
+            }
+            Decision::HandIn { drop, load } => {
+                state.in_pocket.insert(drop);
+                *loaded = load;
+                state.spindle_empty = false;
+            }
+            Decision::Manual(_) => {
+                // a change to T0 by hand leaves the spindle empty
+                *loaded = to;
+                state.spindle_empty = to == 0;
+                state.in_pocket.remove(&to);
+            }
+            Decision::Refuse(_) => {}
+        }
+    }
+
+    /// The rack's part of the change: (tool put away, tool fetched).
+    pub fn rack_part(&self) -> (Option<u32>, Option<u32>) {
+        match *self {
+            Decision::Auto { drop, pick } => (drop, pick),
+            Decision::HandOut { pick, .. } => (None, Some(pick)),
+            Decision::HandIn { drop, .. } => (Some(drop), None),
+            Decision::Manual(_) | Decision::Refuse(_) => (None, None),
+        }
+    }
+
+    /// For a change that is part by hand, part by the rack: what each does, in order.
+    pub fn mixed_text(&self) -> Option<String> {
+        match *self {
+            Decision::HandOut { out, pick } => Some(format!("T{out} out by hand, then T{pick} from the rack")),
+            Decision::HandIn { drop, load } => Some(format!("T{drop} into the rack, then T{load} in by hand")),
+            _ => None,
+        }
     }
 }
 
@@ -484,38 +557,55 @@ pub fn tool_changes(text: &str) -> Vec<(usize, u32)> {
     out
 }
 
-/// What a program's tool changes come to with the rack as it stands: how many the rack makes, and
-/// the ones left to do by hand (line, tool, why). An error if one of them would be refused.
-pub fn check_program(s: &AtcSettings, state: &AtcState, loaded: u32, changes: &[(usize, u32)]) -> Result<(usize, Vec<(usize, u32, String)>), String> {
+/// What a program's tool changes come to with the rack as it stands.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProgramChanges {
+    /// Changes the rack makes by itself.
+    pub auto: usize,
+    /// Changes made half by hand, half by the rack: (line, 0-based; tool; what is done how).
+    pub mixed: Vec<(usize, u32, String)>,
+    /// Changes left wholly to the operator: (line, tool, why).
+    pub hand: Vec<(usize, u32, String)>,
+}
+
+impl ProgramChanges {
+    /// One line for the log or the Tools page, if the rack has anything to do with this program.
+    pub fn summary(&self) -> Option<String> {
+        if self.auto == 0 && self.mixed.is_empty() && self.hand.is_empty() {
+            return None;
+        }
+        let list = |v: &[(usize, u32, String)]| v.iter().map(|(line, tool, _)| format!("T{tool} (line {})", line + 1)).collect::<Vec<_>>().join(", ");
+        let mut out = format!("{} tool change{} by the rack", self.auto, if self.auto == 1 { "" } else { "s" });
+        if !self.mixed.is_empty() {
+            out += &format!("; part by hand, part by the rack: {}", list(&self.mixed));
+        }
+        if !self.hand.is_empty() {
+            out += &format!("; by hand: {}", list(&self.hand));
+        }
+        Some(out)
+    }
+}
+
+/// What a program's tool changes come to with the rack as it stands: how many the rack makes, the
+/// ones part by hand, and the ones left to do by hand. An error if one of them would be refused.
+pub fn check_program(s: &AtcSettings, state: &AtcState, loaded: u32, changes: &[(usize, u32)]) -> Result<ProgramChanges, String> {
     let mut state = state.clone();
     let mut loaded = loaded;
-    let (mut auto, mut hand) = (0, Vec::new());
+    let mut out = ProgramChanges::default();
     for &(line, tool) in changes {
         if tool != 0 && tool == loaded {
             continue;
         }
-        match decide(s, &state, loaded, tool) {
-            Decision::Auto { drop, pick } => {
-                if let Some(t) = drop {
-                    state.in_pocket.insert(t);
-                }
-                if let Some(t) = pick {
-                    state.in_pocket.remove(&t);
-                }
-                loaded = pick.unwrap_or(0);
-                state.spindle_empty = pick.is_none();
-                auto += 1;
-            }
-            Decision::Manual(why) => {
-                hand.push((line, tool, why.unwrap_or_default()));
-                loaded = tool;
-                state.spindle_empty = false;
-                state.in_pocket.remove(&tool);
-            }
+        let d = decide(s, &state, loaded, tool);
+        match &d {
+            Decision::Auto { .. } => out.auto += 1,
+            Decision::HandOut { .. } | Decision::HandIn { .. } => out.mixed.push((line, tool, d.mixed_text().unwrap_or_default())),
+            Decision::Manual(why) => out.hand.push((line, tool, why.clone().unwrap_or_default())),
             Decision::Refuse(why) => return Err(format!("line {}: tool change to T{tool}: {why}", line + 1)),
         }
+        d.follow(&mut state, &mut loaded, tool);
     }
-    Ok((auto, hand))
+    Ok(out)
 }
 
 /// One move of a change, for the preview and for checking: machine X, Y, Z of its end.
@@ -615,9 +705,14 @@ mod tests {
         st.spindle_empty = false;
         assert_eq!(decide(&s, &st, 1, 2), Decision::Auto { drop: Some(1), pick: Some(2) });
         assert_eq!(decide(&s, &st, 1, 0), Decision::Auto { drop: Some(1), pick: None });
-        // a tool with no pocket, either way: by hand
-        assert!(matches!(decide(&s, &st, 1, 7), Decision::Manual(Some(_))));
-        assert!(matches!(decide(&s, &st, 7, 2), Decision::Manual(Some(_))));
+        // a tool with no pocket: the rack does its half, the operator the other
+        assert_eq!(decide(&s, &st, 1, 7), Decision::HandIn { drop: 1, load: 7 });
+        assert_eq!(decide(&s, &st, 7, 2), Decision::HandOut { out: 7, pick: 2 });
+        // no pocket either side, or nothing known about the spindle: wholly by hand
+        assert!(matches!(decide(&s, &st, 7, 8), Decision::Manual(Some(_))));
+        assert!(matches!(decide(&s, &st, 0, 7), Decision::Manual(Some(_))));
+        // the wanted rack tool isn't in its pocket: by hand, as before
+        assert!(matches!(decide(&s, &st, 7, 1), Decision::Manual(Some(_))));
         // not known what's in the spindle: by hand
         assert!(matches!(decide(&s, &st, 0, 2), Decision::Manual(Some(_))));
         // the wanted tool isn't in its pocket
@@ -625,6 +720,8 @@ mod tests {
         // its own pocket is marked full: something is wrong, don't drive a nut onto a nut
         st.in_pocket.insert(1);
         assert!(matches!(decide(&s, &st, 1, 2), Decision::Refuse(_)));
+        // ...and to a tool with no pocket the rack can't put it away: by hand, as before
+        assert!(matches!(decide(&s, &st, 1, 7), Decision::Manual(Some(_))));
         let off = AtcSettings { enabled: false, ..rack() };
         assert_eq!(decide(&off, &st, 1, 2), Decision::Manual(None));
     }
@@ -665,11 +762,18 @@ mod tests {
         assert_eq!(changes, [(1, 1), (4, 2), (6, 7), (7, 1), (9, 0)]);
         let s = rack();
         let st = AtcState { in_pocket: [1, 2, 99].into(), spindle_empty: true, ..Default::default() };
-        let (auto, hand) = check_program(&s, &st, 0, &changes).unwrap();
-        // T1 and T2 by the rack; T7 has no pocket; back to T1 by hand because T7 can't be put away;
-        // T0 puts T1 away
-        assert_eq!(auto, 3);
-        assert_eq!(hand.iter().map(|h| (h.0, h.1)).collect::<Vec<_>>(), [(6, 7), (7, 1)]);
+        let p = check_program(&s, &st, 0, &changes).unwrap();
+        // T1 and T2 by the rack; T2 into the rack and T7 in by hand; T7 out by hand and T1 from the
+        // rack; T0 puts T1 away
+        assert_eq!(p.auto, 3);
+        assert_eq!(p.mixed.iter().map(|h| (h.0, h.1)).collect::<Vec<_>>(), [(6, 7), (7, 1)]);
+        assert!(p.hand.is_empty());
+        assert_eq!(p.mixed[0].2, "T2 into the rack, then T7 in by hand");
+        assert_eq!(p.mixed[1].2, "T7 out by hand, then T1 from the rack");
+        // the probe to a rack tool and back, then T0 with the probe in: by hand
+        let p = check_program(&s, &AtcState { in_pocket: [1, 2].into(), spindle_empty: true, ..Default::default() }, 0, &[(0, 7), (1, 1), (2, 7), (3, 0)]).unwrap();
+        assert_eq!((p.auto, p.mixed.len()), (0, 2));
+        assert_eq!(p.hand.iter().map(|h| (h.0, h.1)).collect::<Vec<_>>(), [(0, 7), (3, 0)]);
         // T1 both in the spindle and marked in its pocket: refused before the program starts
         let bad = AtcState { in_pocket: [1, 2].into(), ..Default::default() };
         assert!(check_program(&s, &bad, 1, &changes[1..]).unwrap_err().contains("line 5"));

@@ -68,7 +68,12 @@ impl App {
     fn tool_change_panel(&mut self, ui: &mut egui::Ui, tc: &ToolChangeView, tool: Option<&Tool>, measure: bool) {
         let loading = tc.stage == ToolChangeStage::Loading;
         let from = if tc.from == 0 { "T?".to_string() } else { format!("T{}", tc.from) };
-        ui.label(RichText::new(format!("TOOL CHANGE   ·   out: {from}")).size(16.0).color(MUTED).strong());
+        let how = match &tc.auto {
+            Some(a) if a.hand_out.is_some() || a.hand_in.is_some() => "   ·   PART BY HAND, PART BY THE RACK",
+            Some(_) => "   ·   BY THE RACK",
+            None => "",
+        };
+        ui.label(RichText::new(format!("TOOL CHANGE   ·   out: {from}{how}")).size(16.0).color(MUTED).strong());
         ui.label(RichText::new(format!("T{}", tc.to)).font(FontId::monospace(110.0)).color(ACCENT).strong());
         let description = tool.map(|t| t.description.trim()).filter(|d| !d.is_empty()).unwrap_or("Not in the tool table");
         ui.label(RichText::new(description).size(30.0).color(TEXT).strong());
@@ -102,36 +107,54 @@ impl App {
         };
         let now = order(tc.stage);
         let measure_now = if loading { measure } else { tc.measure };
-        // each row: where it stands against the step being done now, its text, whether it happens
-        let mut rows: Vec<(std::cmp::Ordering, String, bool)> = Vec::new();
+        // each row: where it stands against the step being done now, its text, whether it happens, and
+        // who does it (the operator or the rack), when the change is part by hand
+        let mut rows: Vec<(std::cmp::Ordering, String, bool, Option<bool>)> = Vec::new();
         match &tc.auto {
-            // the tool rack does it: its own steps, in the order they happen
+            // the tool rack does it, maybe with a part by hand: its own steps, in the order they happen
             Some(auto) => {
+                let mixed = auto.hand_out.is_some() || auto.hand_in.is_some();
                 let at = match tc.stage {
+                    // after the rack's drop-off, going to the change position to load by hand
+                    ToolChangeStage::Moving if auto.hand_in.is_some() && auto.attempt > 0 => 4,
                     ToolChangeStage::Moving => 0,
-                    ToolChangeStage::DroppingOff => 1,
-                    ToolChangeStage::Checking => 2,
-                    ToolChangeStage::PickingUp | ToolChangeStage::Loading => 3,
-                    ToolChangeStage::Measuring | ToolChangeStage::Mismatch | ToolChangeStage::Slipped => 4,
-                    ToolChangeStage::Returning => 5,
+                    ToolChangeStage::Loading if auto.hand_out.is_some() => 1,
+                    ToolChangeStage::DroppingOff => 2,
+                    ToolChangeStage::Checking => 3,
+                    ToolChangeStage::PickingUp | ToolChangeStage::Loading => 4,
+                    ToolChangeStage::Measuring | ToolChangeStage::Mismatch | ToolChangeStage::Slipped => 5,
+                    ToolChangeStage::Returning => 6,
                 };
-                let mut row = |i: i32, text: String, on: bool| rows.push((i.cmp(&at), text, on));
-                row(0, "Stop the spindle, raise Z, go to the rack".to_string(), true);
+                let who = |hand: bool| mixed.then_some(hand);
+                let mut row = |i: i32, text: String, on: bool, hand: Option<bool>| rows.push((i.cmp(&at), text, on, hand));
+                let checked = self.snap.config.atc.verify_dropoff;
+                match auto.hand_out {
+                    Some(_) => row(0, "Stop the spindle, raise Z, move the bed back".to_string(), true, who(false)),
+                    None => row(0, "Stop the spindle, raise Z, go to the rack".to_string(), true, who(false)),
+                }
+                if let Some(t) = auto.hand_out {
+                    row(1, format!("Take T{t} out with its collet and nut: leave the spindle empty"), true, who(true));
+                    row(3, "Check on the tool setter that the spindle is empty".to_string(), checked, who(false));
+                }
                 if let Some(t) = auto.drop {
                     let again = if auto.attempt > 1 { format!(" (try {})", auto.attempt) } else { String::new() };
-                    row(1, format!("Put T{t} into its pocket: reverse spin{again}"), true);
-                    row(2, "Check on the tool setter that the spindle is empty".to_string(), self.snap.config.atc.verify_dropoff);
+                    row(2, format!("Put T{t} into its pocket: reverse spin{again}"), true, who(false));
+                    row(3, "Check on the tool setter that the spindle is empty".to_string(), checked, who(false));
                 }
                 if let Some(t) = auto.pick {
-                    row(3, format!("Thread T{t}'s nut on and tap it tight"), true);
-                    row(4, "Measure it twice on the tool setter".to_string(), measure_now);
+                    row(4, format!("Thread T{t}'s nut on and tap it tight"), true, who(false));
+                    row(5, "Measure it twice on the tool setter".to_string(), measure_now, who(false));
+                }
+                if let Some(t) = auto.hand_in {
+                    row(4, format!("Move the bed back, load T{t}"), true, who(true));
+                    row(5, "Measure it twice on the tool setter".to_string(), measure_now, who(false));
                 }
                 if tc.return_to_start {
-                    row(5, "Go back and carry on with the program".to_string(), true);
+                    row(6, "Go back and carry on with the program".to_string(), true, who(false));
                 }
             }
             None => {
-                let mut row = |i: i32, text: String, on: bool| rows.push((i.cmp(&now), text, on));
+                let mut row = |i: i32, text: String, on: bool| rows.push((i.cmp(&now), text, on, None));
                 row(0, "Stop the spindle, raise Z, move the bed back".to_string(), true);
                 row(1, format!("Load T{}", tc.to), true);
                 row(2, "Measure it twice on the tool setter".to_string(), measure_now);
@@ -140,35 +163,46 @@ impl App {
                 }
             }
         }
-        for (when, text, on) in rows {
-            step_row(ui, &text, when, on);
+        for (when, text, on, hand) in rows {
+            step_row(ui, &text, when, on, hand);
         }
         ui.add_space(16.0);
 
         let wide = Vec2::new(ui.available_width(), 120.0);
         match tc.stage {
             ToolChangeStage::Loading => {
-                let title = match &tc.checks {
-                    Some(_) => format!("Put the touch probe (T{}) in the spindle, make the checks below, then press Continue.", tc.to),
-                    None if tc.to == 0 => "Take the tool out with its collet and nut, leave the spindle empty, then press Continue.".to_string(),
-                    None => format!("Put T{} in the spindle and tighten it, then press Continue.", tc.to),
+                // part by hand, part by the rack: the operator takes the old tool out, the rack fetches the new one
+                let hand_out = tc.auto.as_ref().and_then(|a| a.hand_out.map(|out| (out, a.pick)));
+                let title = match (&tc.checks, hand_out) {
+                    (_, Some((out, _))) => format!("BY HAND: take T{out} out with its collet and nut, leave the spindle EMPTY, then press Continue."),
+                    (Some(_), _) => format!("Put the touch probe (T{}) in the spindle, make the checks below, then press Continue.", tc.to),
+                    (None, _) if tc.to == 0 => "Take the tool out with its collet and nut, leave the spindle empty, then press Continue.".to_string(),
+                    (None, _) => format!("Put T{} in the spindle and tighten it, then press Continue.", tc.to),
                 };
-                notice(ui, AMBER, &title, "The machine moves to the tool setter as soon as you do: keep your hands and the wrenches clear.");
+                let detail = match hand_out {
+                    Some((_, Some(pick))) => format!(
+                        "Then the rack takes over: rcnc checks on the tool setter that nothing is left on the spindle and picks up T{pick} by itself. The machine moves as soon as you press Continue: keep your hands and the wrenches clear."
+                    ),
+                    _ => "The machine moves to the tool setter as soon as you do: keep your hands and the wrenches clear.".to_string(),
+                };
+                notice(ui, AMBER, &title, &detail);
                 ui.add_space(10.0);
                 if let Some(k) = &tc.checks {
                     probe_checks(ui, k, &self.machine);
                     ui.add_space(6.0);
                 }
-                let mut m = measure && tc.to != 0;
-                // T0: nothing to measure (rcnc never touches the bare spindle off)
-                if tc.to != 0 && ui.checkbox(&mut m, RichText::new("Measure the tool on the setter").size(18.0)).changed() {
+                // T0: nothing to measure (rcnc never touches the bare spindle off). Taking a tool out for the
+                // rack: the rack's pickup is measured as its settings say.
+                let ask = tc.to != 0 && hand_out.is_none();
+                let mut m = measure && ask;
+                if ask && ui.checkbox(&mut m, RichText::new("Measure the tool on the setter").size(18.0)).changed() {
                     self.tc_measure = Some(m);
                 }
                 self.ears.tap_ui(ui, tc.to, &self.machine);
                 ui.add_space(10.0);
                 let missing = tc.checks.as_ref().and_then(|k| k.missing());
                 if ui.add_enabled(missing.is_none(), huge_button("Continue", GREEN).min_size(wide)).clicked() {
-                    self.machine.send(Command::ToolChangeContinue { measure: Some(m) });
+                    self.machine.send(Command::ToolChangeContinue { measure: ask.then_some(m) });
                 }
                 match missing {
                     Some(why) => ui.label(RichText::new(why).size(15.0).color(AMBER)),
@@ -209,6 +243,9 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(28.0));
                     let text = match tc.stage {
+                        ToolChangeStage::Moving if tc.auto.as_ref().is_some_and(|a| a.hand_out.is_some() || (a.hand_in.is_some() && a.attempt > 0)) => {
+                            "Moving the bed back for the part by hand…"
+                        }
                         ToolChangeStage::Moving if tc.auto.is_some() => "Raising Z and going to the tool rack…",
                         ToolChangeStage::Moving => "Raising Z and moving the bed back…",
                         ToolChangeStage::Measuring => "Measuring the tool…",
@@ -322,8 +359,9 @@ fn notice(ui: &mut egui::Ui, color: Color32, title: &str, detail: &str) {
         });
 }
 
-/// One step of the change: a dot (done, current or to come) and its text.
-fn step_row(ui: &mut egui::Ui, text: &str, when: std::cmp::Ordering, on: bool) {
+/// One step of the change: a dot (done, current or to come), who makes it when the change is part by
+/// hand (`Some(true)`: the operator, `Some(false)`: the rack), and its text.
+fn step_row(ui: &mut egui::Ui, text: &str, when: std::cmp::Ordering, on: bool, hand: Option<bool>) {
     use std::cmp::Ordering::*;
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
@@ -347,6 +385,13 @@ fn step_row(ui: &mut egui::Ui, text: &str, when: std::cmp::Ordering, on: bool) {
             _ => {
                 p.circle_stroke(c, 9.0, Stroke::new(2.0_f32, color));
             }
+        }
+        if let Some(hand) = hand {
+            let (tag, c) = if hand { ("BY HAND", AMBER) } else { ("RACK", ACCENT) };
+            let (r, _) = ui.allocate_exact_size(Vec2::new(86.0, 24.0), Sense::hover());
+            let p = ui.painter();
+            p.rect_stroke(r.shrink(1.0), CornerRadius::same(5), Stroke::new(1.5_f32, if on { c } else { MUTED }), egui::StrokeKind::Inside);
+            p.text(r.center(), Align2::CENTER_CENTER, tag, FontId::proportional(13.0), if on { c } else { MUTED });
         }
         let mut t = RichText::new(text).size(20.0).color(if when == Equal && on { TEXT } else { color });
         if !on {
