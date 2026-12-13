@@ -767,6 +767,36 @@ mod tests {
     }
 
     #[test]
+    fn t0_by_hand_leaves_the_spindle_empty_and_the_rack_takes_the_next_tool() {
+        // A tool with no pocket (the probe in the ATC sampler's programs) loaded by hand, then T0 by
+        // hand: the spindle is empty, so the next tool comes from the rack, not by hand. T0 is never
+        // touched off: there is nothing on the spindle to measure.
+        let (mut c, clock, rack) = setup(&[(1, 5.0)], None, |_| {});
+        c.handle(Command::Load { name: "t".into(), text: "T7 M6\nG0 Z100\nT0 M6\nG0 Z100\nT1 M6\nG0 Z100\nM30".into() });
+        c.handle(Command::CycleStart);
+        let loading = |to: u32| move |c: &Controller| c.snapshot().tool_change.as_ref().is_some_and(|t| t.stage == ToolChangeStage::Loading && t.to == to);
+        run(&mut c, &clock, 200.0, loading(7));
+        rack.lock().unwrap().held = Some(crate::sim::SimTool { number: 7, length: 1000, unscrewed: 0 });
+        c.handle(Command::ToolChangeContinue { measure: Some(true) });
+        run(&mut c, &clock, 300.0, loading(0));
+        let tc = c.snapshot().tool_change.unwrap();
+        assert!(tc.auto.is_none() && !tc.measure, "T0 by hand, not measured: {tc:?}");
+        rack.lock().unwrap().held = None;
+        // even if the operator asks for a measurement, the empty spindle is not touched off
+        c.handle(Command::ToolChangeContinue { measure: Some(true) });
+        run(&mut c, &clock, 900.0, |c| matches!(c.mode(), Mode::Idle | Mode::Alarm));
+        let s = c.snapshot();
+        assert_eq!(s.mode, Mode::Idle, "{:?}", s.log);
+        assert!(logged(&c, "Program finished"), "{:?}", s.log);
+        let r = rack.lock().unwrap();
+        assert_eq!(r.events, ["T1 threaded on at 3000 rpm"], "{:?}", s.log);
+        assert!(r.crashes.is_empty(), "{:?}", r.crashes);
+        assert_eq!(s.atc.spindle_tool, 1);
+        assert_eq!(s.log.iter().filter(|l| l.contains("Tool touched off")).count(), 2, "T7 and T1 only: {:?}", s.log);
+        assert!(!logged(&c, "rcnc doesn't know what is in the spindle"));
+    }
+
+    #[test]
     fn the_probe_is_changed_gently_and_t0_empties_the_spindle() {
         let (mut c, clock, rack) = setup(&[(1, 5.0), (99, 20.0)], None, |_| {});
         run_program(&mut c, &clock, "T99 M6\nM30");

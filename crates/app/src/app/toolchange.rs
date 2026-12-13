@@ -150,6 +150,7 @@ impl App {
             ToolChangeStage::Loading => {
                 let title = match &tc.checks {
                     Some(_) => format!("Put the touch probe (T{}) in the spindle, make the checks below, then press Continue.", tc.to),
+                    None if tc.to == 0 => "Take the tool out with its collet and nut, leave the spindle empty, then press Continue.".to_string(),
                     None => format!("Put T{} in the spindle and tighten it, then press Continue.", tc.to),
                 };
                 notice(ui, AMBER, &title, "The machine moves to the tool setter as soon as you do: keep your hands and the wrenches clear.");
@@ -158,8 +159,9 @@ impl App {
                     probe_checks(ui, k, &self.machine);
                     ui.add_space(6.0);
                 }
-                let mut m = measure;
-                if ui.checkbox(&mut m, RichText::new("Measure the tool on the setter").size(18.0)).changed() {
+                let mut m = measure && tc.to != 0;
+                // T0: nothing to measure (rcnc never touches the bare spindle off)
+                if tc.to != 0 && ui.checkbox(&mut m, RichText::new("Measure the tool on the setter").size(18.0)).changed() {
                     self.tc_measure = Some(m);
                 }
                 self.ears.tap_ui(ui, tc.to, &self.machine);

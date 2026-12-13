@@ -182,13 +182,15 @@ impl Controller {
             });
             match probe {
                 Some(checks) => c.info(format!("Load the touch probe (T{tool}), {checks}, then press Continue (or Cycle Start)")),
+                None if tool == 0 => c.info("Take the tool out with its collet and nut, leave the spindle empty, then press Continue (or Cycle Start)"),
                 None => c.info(format!("Load tool {tool}, then press Continue (or Cycle Start)")),
             }
             Ok(vec![])
         })));
         steps.push_back(Step::Operator);
         steps.push_back(Step::Then(Box::new(|c, _| {
-            if !c.tool_change.as_ref().is_some_and(|t| t.view.measure) {
+            // T0 is an empty spindle: there is no tool to touch off (the bare spindle nose would hit the setter)
+            if !c.tool_change.as_ref().is_some_and(|t| t.view.measure && t.view.to != 0) {
                 return Ok(vec![]);
             }
             c.stage(ToolChangeStage::Measuring);
@@ -202,7 +204,7 @@ impl Controller {
                 from: self.loaded_tool,
                 to: tool,
                 stage: ToolChangeStage::Moving,
-                measure: self.config.tool_change_touch_off,
+                measure: self.config.tool_change_touch_off && tool != 0,
                 return_to_start: tc.return_to_start,
                 problem: None,
                 measured_stickout: None,
@@ -295,9 +297,10 @@ impl Controller {
         }
         self.loaded_tool = view.to;
         if view.auto.is_none() {
-            // changed by hand: the new tool is in the spindle, not in a pocket
+            // changed by hand: the new tool is in the spindle, not in a pocket; a change to T0 by hand
+            // leaves the spindle empty (the operator took the tool out), so the rack can pick up next
             self.atc.spindle_tool = view.to;
-            self.atc.spindle_empty = false;
+            self.atc.spindle_empty = view.to == 0;
             self.atc.in_pocket.remove(&view.to);
         }
         if view.to == 0 {
