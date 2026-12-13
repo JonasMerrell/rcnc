@@ -121,9 +121,10 @@ impl App {
                     ToolChangeStage::Loading if auto.hand_out.is_some() => 1,
                     ToolChangeStage::DroppingOff => 2,
                     ToolChangeStage::Checking => 3,
-                    ToolChangeStage::PickingUp | ToolChangeStage::Loading => 4,
-                    ToolChangeStage::Measuring | ToolChangeStage::Mismatch | ToolChangeStage::Slipped => 5,
-                    ToolChangeStage::Returning => 6,
+                    ToolChangeStage::PickingUp => 4,
+                    ToolChangeStage::Loading => 5,
+                    ToolChangeStage::Measuring | ToolChangeStage::Mismatch | ToolChangeStage::Slipped => 6,
+                    ToolChangeStage::Returning => 7,
                 };
                 let who = |hand: bool| mixed.then_some(hand);
                 let mut row = |i: i32, text: String, on: bool, hand: Option<bool>| rows.push((i.cmp(&at), text, on, hand));
@@ -143,20 +144,25 @@ impl App {
                 }
                 if let Some(t) = auto.pick {
                     row(4, format!("Thread T{t}'s nut on and tap it tight"), true, who(false));
-                    row(5, "Measure it twice on the tool setter".to_string(), measure_now, who(false));
+                    row(6, "Measure it twice on the tool setter".to_string(), measure_now, who(false));
                 }
                 if let Some(t) = auto.hand_in {
-                    row(4, format!("Move the bed back, load T{t}"), true, who(true));
-                    row(5, "Measure it twice on the tool setter".to_string(), measure_now, who(false));
+                    row(4, "Raise Z, move the bed back".to_string(), true, who(false));
+                    row(5, format!("Load T{t}"), true, who(true));
+                    row(6, "Measure it twice on the tool setter".to_string(), measure_now, who(false));
                 }
                 if tc.return_to_start {
-                    row(6, "Go back and carry on with the program".to_string(), true, who(false));
+                    row(7, "Go back and carry on with the program".to_string(), true, who(false));
                 }
             }
             None => {
                 let mut row = |i: i32, text: String, on: bool| rows.push((i.cmp(&now), text, on, None));
                 row(0, "Stop the spindle, raise Z, move the bed back".to_string(), true);
-                row(1, format!("Load T{}", tc.to), true);
+                match tc.to {
+                    0 if tc.from != 0 => row(1, format!("Take T{} out: leave the spindle empty", tc.from), true),
+                    0 => row(1, "Take the tool out: leave the spindle empty".to_string(), true),
+                    t => row(1, format!("Load T{t}"), true),
+                }
                 row(2, "Measure it twice on the tool setter".to_string(), measure_now);
                 if tc.return_to_start {
                     row(3, "Go back and carry on with the program".to_string(), true);
@@ -360,7 +366,7 @@ fn notice(ui: &mut egui::Ui, color: Color32, title: &str, detail: &str) {
 }
 
 /// One step of the change: a dot (done, current or to come), who makes it when the change is part by
-/// hand (`Some(true)`: the operator, `Some(false)`: the rack), and its text.
+/// hand (`Some(true)`: the operator, `Some(false)`: rcnc and the rack by themselves), and its text.
 fn step_row(ui: &mut egui::Ui, text: &str, when: std::cmp::Ordering, on: bool, hand: Option<bool>) {
     use std::cmp::Ordering::*;
     ui.horizontal(|ui| {
@@ -387,7 +393,7 @@ fn step_row(ui: &mut egui::Ui, text: &str, when: std::cmp::Ordering, on: bool, h
             }
         }
         if let Some(hand) = hand {
-            let (tag, c) = if hand { ("BY HAND", AMBER) } else { ("RACK", ACCENT) };
+            let (tag, c) = if hand { ("BY HAND", AMBER) } else { ("AUTO", ACCENT) };
             let (r, _) = ui.allocate_exact_size(Vec2::new(86.0, 24.0), Sense::hover());
             let p = ui.painter();
             p.rect_stroke(r.shrink(1.0), CornerRadius::same(5), Stroke::new(1.5_f32, if on { c } else { MUTED }), egui::StrokeKind::Inside);

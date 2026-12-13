@@ -147,7 +147,7 @@ Wiring and settings, in this order. Nothing here should be done with tools in th
 | `pockets[]` `tool`, `x`, `y`, `seat_z`, `kind` | none | One row per pocket. `seat_z`: spindle Z with a fully screwed-on nut resting on the pocket floor. `kind`: `Tool` or `Probe`. |
 | `clearance_z` | 0 | Travel height to, from and along the rack. Z is raised to it, never lowered. |
 | `max_stickout` | 35 | Longest tool below the nut, for the clearance check (65 with the probe tower). |
-| `approach_dy` | -45 | The spindle goes to the pocket's X at this Y offset, then feeds in (the lid opens). |
+| `approach_dy` | 45 | The spindle goes to the pocket's X at this Y offset, then feeds in (the lid opens). Signed: a rack near the Y home end needs a negative one. |
 | `lid_feed`, `approach_feed` | 1500 | mm/min under the lid, and down over a pocket. |
 | `pitch`, `thread_length` | 1.5, 5.5 | The nut's thread. 5.5 mm was read off photos, not measured. |
 | `thread_start_gap` | 3 | The pickup starts the spindle this far above the threads touching. |

@@ -961,6 +961,14 @@ mod tests {
         assert!(!logged(&c, "rcnc doesn't know what is in the spindle"));
     }
 
+    #[test]
+    fn the_simulators_demo_rack_passes_its_own_checks() {
+        // what `--sim --sim-rack` stands in the simulator when the settings have no pockets
+        let mut c = crate::sim::dmc2_sim_config();
+        crate::sim::add_demo_rack(&mut c);
+        c.atc.validate(&c).unwrap();
+    }
+
     /// The rack without the probe's pocket: T99 (the touch probe) is changed by hand, T1 and T2 by the rack.
     fn probe_by_hand_config() -> MachineConfig {
         let mut c = rack_config();

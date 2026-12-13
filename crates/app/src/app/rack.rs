@@ -126,13 +126,16 @@ impl App {
             hand: self.toolpath.hand_changes.clone(),
         };
         if changes.summary().is_some() {
-            ui.label(RichText::new(format!("This program: {} change{} by the rack", changes.auto, if changes.auto == 1 { "" } else { "s" })).color(MUTED));
-            for (line, tool, what) in &changes.mixed {
-                ui.label(RichText::new(format!("  T{tool} (line {}): part by hand: {what}", line + 1)).color(AMBER));
-            }
-            for (line, tool, why) in &changes.hand {
+            ui.label(RichText::new(format!("This program: {} change{} by the rack by itself", changes.auto, if changes.auto == 1 { "" } else { "s" })).color(MUTED));
+            // the others in program order: part by hand (amber), wholly by hand (grey)
+            let mut others: Vec<(usize, String, egui::Color32)> = changes.mixed.iter().map(|(line, tool, what)| (*line, format!("T{tool} (line {}): part by hand: {what}", line + 1), AMBER)).collect();
+            others.extend(changes.hand.iter().map(|(line, tool, why)| {
                 let why = if why.is_empty() { String::new() } else { format!(": {why}") };
-                ui.label(RichText::new(format!("  T{tool} (line {}): by hand{why}", line + 1)).color(MUTED));
+                (*line, format!("T{tool} (line {}): by hand{why}", line + 1), MUTED)
+            }));
+            others.sort_by_key(|o| o.0);
+            for (_, text, color) in others {
+                ui.label(RichText::new(format!("  {text}")).color(color));
             }
         }
 
