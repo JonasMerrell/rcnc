@@ -1817,15 +1817,11 @@ impl Controller {
                         let changes = crate::atc::tool_changes(&self.program);
                         match crate::atc::check_program(&self.config.atc, &self.atc, self.loaded_tool, &changes) {
                             Err(e) => return self.info(format!("Not started: {e}")),
-                            Ok((auto, hand)) if auto > 0 || !hand.is_empty() => {
-                                let by_hand = hand.iter().map(|(line, tool, _)| format!("T{tool} (line {})", line + 1)).collect::<Vec<_>>().join(", ");
-                                self.info(format!(
-                                    "Tool rack: {auto} tool change{} by the rack{}",
-                                    if auto == 1 { "" } else { "s" },
-                                    if by_hand.is_empty() { String::new() } else { format!("; by hand: {by_hand}") }
-                                ));
+                            Ok(p) => {
+                                if let Some(text) = p.summary() {
+                                    self.info(format!("Tool rack: {text}"));
+                                }
                             }
-                            Ok(_) => {}
                         }
                     }
                 }

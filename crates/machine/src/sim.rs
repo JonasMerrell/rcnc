@@ -276,6 +276,9 @@ pub fn add_demo_rack(c: &mut MachineConfig) {
         .map(|(tool, x, kind)| Pocket { tool, x: at(c, 0, x), y, seat_z: seat, kind })
         .collect();
     c.atc.clearance_z = at(c, 2, 125.0);
+    // the pockets are near the simulator's Y home end: approached from below (the default +45 is past
+    // the home switch, so every change would be refused)
+    c.atc.approach_dy = -45.0;
     c.atc.enabled = true;
     c.spindle_reversible = true;
 }

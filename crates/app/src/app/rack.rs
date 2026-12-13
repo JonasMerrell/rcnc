@@ -18,7 +18,7 @@ impl App {
         let mut changed = false;
         changed |= ui
             .checkbox(&mut c.atc.enabled, "M6 changes tools in the rack by itself when both tools have a pocket")
-            .on_hover_text("Other tools are changed by hand as before. Set the pockets up first: turning this on checks them.")
+            .on_hover_text("Between a rack tool and one without a pocket (the touch probe), the rack does its half and you do the other at the change position: take the old tool out, or put the new one in. Set the pockets up first: turning this on checks them.")
             .changed();
         if !c.spindle_reversible {
             ui.label(RichText::new("The release needs the spindle to run in reverse: wire the reverse output (pin 12 to the VFD's REV terminal) and tick \"Spindle can run in reverse\" on the Settings page.").size(12.0).color(AMBER));
@@ -118,19 +118,26 @@ impl App {
                 c.atc.pockets.push(next);
                 changed = true;
             }
-            if self.toolpath.rack_changes > 0 || !self.toolpath.hand_changes.is_empty() {
-                let by_hand = self.toolpath.hand_changes.iter().map(|(line, tool, _)| format!("T{tool} (line {})", line + 1)).collect::<Vec<_>>().join(", ");
-                ui.label(
-                    RichText::new(format!(
-                        "This program: {} change{} by the rack{}",
-                        self.toolpath.rack_changes,
-                        if self.toolpath.rack_changes == 1 { "" } else { "s" },
-                        if by_hand.is_empty() { String::new() } else { format!(", by hand: {by_hand}") }
-                    ))
-                    .color(MUTED),
-                );
-            }
         });
+        // which of the program's changes the rack makes, which are part by hand, and which by hand
+        let changes = machine::atc::ProgramChanges {
+            auto: self.toolpath.rack_changes,
+            mixed: self.toolpath.mixed_changes.clone(),
+            hand: self.toolpath.hand_changes.clone(),
+        };
+        if changes.summary().is_some() {
+            ui.label(RichText::new(format!("This program: {} change{} by the rack by itself", changes.auto, if changes.auto == 1 { "" } else { "s" })).color(MUTED));
+            // the others in program order: part by hand (amber), wholly by hand (grey)
+            let mut others: Vec<(usize, String, egui::Color32)> = changes.mixed.iter().map(|(line, tool, what)| (*line, format!("T{tool} (line {}): part by hand: {what}", line + 1), AMBER)).collect();
+            others.extend(changes.hand.iter().map(|(line, tool, why)| {
+                let why = if why.is_empty() { String::new() } else { format!(": {why}") };
+                (*line, format!("T{tool} (line {}): by hand{why}", line + 1), MUTED)
+            }));
+            others.sort_by_key(|o| o.0);
+            for (_, text, color) in others {
+                ui.label(RichText::new(format!("  {text}")).color(color));
+            }
+        }
 
         let a = &mut c.atc;
         egui::CollapsingHeader::new("Rack travel and checks").id_salt("rack-travel").show(ui, |ui| {

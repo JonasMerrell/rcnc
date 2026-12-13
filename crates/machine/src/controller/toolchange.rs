@@ -51,6 +51,10 @@ pub struct AutoChangeView {
     pub pick: Option<u32>,
     /// Drop-offs tried so far.
     pub attempt: u32,
+    /// Part by hand: the operator takes this tool (it has no pocket) out before the rack's pickup.
+    pub hand_out: Option<u32>,
+    /// Part by hand: the operator puts this tool (it has no pocket) in after the rack's drop-off.
+    pub hand_in: Option<u32>,
 }
 
 /// What the UI shows while a tool change runs.
@@ -139,16 +143,7 @@ impl Controller {
         self.tool_measured = false;
         self.setter_hit = None;
         self.probe_checks = None;
-        let checks = (tool != 0 && tool == self.config.probing.probe_tool).then(|| {
-            let seg = line.map(|l| self.interp.probe_segment(l)).unwrap_or_default();
-            ProbeChecksView {
-                tapped: false,
-                bores: seg.find_bores.then_some(false),
-                vise: seg.vise.then_some(false),
-                jog_over_stock: seg.find_stock && !seg.vise,
-                bore_stops: if seg.find_bores { seg.bore_stops } else { vec![] },
-            }
-        });
+        let checks = self.probe_checks_for(tool, line);
         self.outputs.spindle_on = false;
         if (self.outputs.flood || self.outputs.mist) && self.config.probing.is_probe(tool) {
             self.info(format!("Coolant off: T{tool} is a touch probe"));
@@ -170,25 +165,17 @@ impl Controller {
         steps.push_back(to(1, change_y));
         steps.push_back(Step::Then(Box::new(move |c, _| {
             c.stage(ToolChangeStage::Loading);
-            let probe = c.tool_change.as_ref().and_then(|t| t.view.checks.as_ref()).map(|k| {
-                let mut v = vec!["tap the stylus"];
-                if k.bores.is_some() {
-                    v.push("clean out the bores");
-                }
-                if k.vise.is_some() {
-                    v.push("check the vise location");
-                }
-                v.join(", ")
-            });
-            match probe {
-                Some(checks) => c.info(format!("Load the touch probe (T{tool}), {checks}, then press Continue (or Cycle Start)")),
+            match c.probe_prompt() {
+                Some(text) => c.info(text),
+                None if tool == 0 => c.info("Take the tool out with its collet and nut, leave the spindle empty, then press Continue (or Cycle Start)"),
                 None => c.info(format!("Load tool {tool}, then press Continue (or Cycle Start)")),
             }
             Ok(vec![])
         })));
         steps.push_back(Step::Operator);
         steps.push_back(Step::Then(Box::new(|c, _| {
-            if !c.tool_change.as_ref().is_some_and(|t| t.view.measure) {
+            // T0 is an empty spindle: there is no tool to touch off (the bare spindle nose would hit the setter)
+            if !c.tool_change.as_ref().is_some_and(|t| t.view.measure && t.view.to != 0) {
                 return Ok(vec![]);
             }
             c.stage(ToolChangeStage::Measuring);
@@ -202,7 +189,7 @@ impl Controller {
                 from: self.loaded_tool,
                 to: tool,
                 stage: ToolChangeStage::Moving,
-                measure: self.config.tool_change_touch_off,
+                measure: self.config.tool_change_touch_off && tool != 0,
                 return_to_start: tc.return_to_start,
                 problem: None,
                 measured_stickout: None,
@@ -221,6 +208,35 @@ impl Controller {
             exec.wait = Wait::Routine;
         }
         self.routine_step();
+    }
+
+    /// Loading the touch probe (by hand) at the M6 on program line `line`: the checks its probing
+    /// cycles up to the next tool change need. None for any other tool.
+    pub(super) fn probe_checks_for(&self, tool: u32, line: Option<usize>) -> Option<ProbeChecksView> {
+        (tool != 0 && tool == self.config.probing.probe_tool).then(|| {
+            let seg = line.map(|l| self.interp.probe_segment(l)).unwrap_or_default();
+            ProbeChecksView {
+                tapped: false,
+                bores: seg.find_bores.then_some(false),
+                vise: seg.vise.then_some(false),
+                jog_over_stock: seg.find_stock && !seg.vise,
+                bore_stops: if seg.find_bores { seg.bore_stops } else { vec![] },
+            }
+        })
+    }
+
+    /// The prompt to load the touch probe, with the checks still to make, or None for another tool.
+    pub(super) fn probe_prompt(&self) -> Option<String> {
+        let t = self.tool_change.as_ref()?;
+        let k = t.view.checks.as_ref()?;
+        let mut v = vec!["tap the stylus"];
+        if k.bores.is_some() {
+            v.push("clean out the bores");
+        }
+        if k.vise.is_some() {
+            v.push("check the vise location");
+        }
+        Some(format!("Load the touch probe (T{}), {}, then press Continue (or Cycle Start)", t.view.to, v.join(", ")))
     }
 
     pub(super) fn stage(&mut self, stage: ToolChangeStage) {
@@ -295,9 +311,10 @@ impl Controller {
         }
         self.loaded_tool = view.to;
         if view.auto.is_none() {
-            // changed by hand: the new tool is in the spindle, not in a pocket
+            // changed by hand: the new tool is in the spindle, not in a pocket; a change to T0 by hand
+            // leaves the spindle empty (the operator took the tool out), so the rack can pick up next
             self.atc.spindle_tool = view.to;
-            self.atc.spindle_empty = false;
+            self.atc.spindle_empty = view.to == 0;
             self.atc.in_pocket.remove(&view.to);
         }
         if view.to == 0 {
