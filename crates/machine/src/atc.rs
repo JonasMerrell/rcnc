@@ -77,6 +77,9 @@ impl Default for Recipe {
 pub struct AtcSettings {
     /// M6 changes tools in the rack by itself when both tools have a pocket.
     pub enabled: bool,
+    /// At a program's own M2/M30, a tool with a pocket is put away (as `M6 T0`), so the next program
+    /// starts with the spindle empty and its first tool comes from the rack.
+    pub put_away_at_end: bool,
     pub pockets: Vec<Pocket>,
     /// Lowest machine Z to travel to, from and along the rack at (Z is raised to it, never lowered).
     /// It must carry the longest tool over the rack: see `needed_clearance`.
@@ -154,6 +157,8 @@ impl Default for AtcSettings {
     fn default() -> Self {
         AtcSettings {
             enabled: false,
+            // Jonas, 2026-12-14: "drop off the tool into the atc at the end of a program so it's ready to go"
+            put_away_at_end: true,
             pockets: Vec::new(),
             clearance_z: 0.0,
             max_stickout: 35.0,
@@ -506,6 +511,44 @@ impl Decision {
     }
 }
 
+/// The T and M words of one program line (comments dropped), in order: (letter, value). A plain
+/// reading, good enough to check a program before it starts.
+fn tm_words(line: &str) -> Vec<(u8, u32)> {
+    let mut code = String::new();
+    let mut depth = 0;
+    for ch in line.chars() {
+        match ch {
+            ';' if depth == 0 => break,
+            '(' => depth += 1,
+            ')' => depth = (depth - 1).max(0),
+            _ if depth == 0 => code.push(ch.to_ascii_uppercase()),
+            _ => {}
+        }
+    }
+    let bytes = code.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'T' || c == b'M' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b' ') {
+                j += 1;
+            }
+            let digits: String = code[start..j].chars().filter(|d| d.is_ascii_digit()).collect();
+            let followed_by_point = j < bytes.len() && bytes[j] == b'.';
+            if let (Ok(v), false) = (digits.parse::<u32>(), followed_by_point) {
+                out.push((c, v));
+            }
+            i = j.max(start);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 /// The tool changes a program asks for, in order: (line, 0-based; tool). A plain reading of the
 /// text (the T word on the M6 line, or the last one before it), good enough to check a program
 /// before it starts; subprograms and macros are not followed.
@@ -513,41 +556,12 @@ pub fn tool_changes(text: &str) -> Vec<(usize, u32)> {
     let mut out = Vec::new();
     let mut selected: Option<u32> = None;
     for (n, line) in text.lines().enumerate() {
-        // drop comments
-        let mut code = String::new();
-        let mut depth = 0;
-        for ch in line.chars() {
-            match ch {
-                ';' if depth == 0 => break,
-                '(' => depth += 1,
-                ')' => depth = (depth - 1).max(0),
-                _ if depth == 0 => code.push(ch.to_ascii_uppercase()),
-                _ => {}
-            }
-        }
-        let bytes = code.as_bytes();
         let mut m6 = false;
-        let mut i = 0;
-        while i < bytes.len() {
-            let c = bytes[i];
-            if c == b'T' || c == b'M' {
-                let start = i + 1;
-                let mut j = start;
-                while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b' ') {
-                    j += 1;
-                }
-                let digits: String = code[start..j].chars().filter(|d| d.is_ascii_digit()).collect();
-                let followed_by_point = j < bytes.len() && bytes[j] == b'.';
-                if let (Ok(v), false) = (digits.parse::<u32>(), followed_by_point) {
-                    if c == b'T' {
-                        selected = Some(v);
-                    } else if v == 6 {
-                        m6 = true;
-                    }
-                }
-                i = j.max(start);
-            } else {
-                i += 1;
+        for (c, v) in tm_words(line) {
+            match (c, v) {
+                (b'T', t) => selected = Some(t),
+                (b'M', 6) => m6 = true,
+                _ => {}
             }
         }
         if let (true, Some(t)) = (m6, selected) {
@@ -555,6 +569,11 @@ pub fn tool_changes(text: &str) -> Vec<(usize, u32)> {
         }
     }
     out
+}
+
+/// The line (0-based) of the program's first M2 or M30, if it has one: where it ends by itself.
+pub fn program_end(text: &str) -> Option<usize> {
+    text.lines().position(|line| tm_words(line).iter().any(|w| matches!(w, (b'M', 2 | 30))))
 }
 
 /// What a program's tool changes come to with the rack as it stands.
@@ -566,12 +585,15 @@ pub struct ProgramChanges {
     pub mixed: Vec<(usize, u32, String)>,
     /// Changes left wholly to the operator: (line, tool, why).
     pub hand: Vec<(usize, u32, String)>,
+    /// The tool put away by the rack at the program's M2/M30 (line, tool), with "put the tool away at
+    /// the end of a program" on.
+    pub put_away: Option<(usize, u32)>,
 }
 
 impl ProgramChanges {
     /// One line for the log or the Tools page, if the rack has anything to do with this program.
     pub fn summary(&self) -> Option<String> {
-        if self.auto == 0 && self.mixed.is_empty() && self.hand.is_empty() {
+        if self.auto == 0 && self.mixed.is_empty() && self.hand.is_empty() && self.put_away.is_none() {
             return None;
         }
         let list = |v: &[(usize, u32, String)]| v.iter().map(|(line, tool, _)| format!("T{tool} (line {})", line + 1)).collect::<Vec<_>>().join(", ");
@@ -582,13 +604,19 @@ impl ProgramChanges {
         if !self.hand.is_empty() {
             out += &format!("; by hand: {}", list(&self.hand));
         }
+        if let Some((line, tool)) = self.put_away {
+            out += &format!("; T{tool} put away at the end (line {})", line + 1);
+        }
         Some(out)
     }
 }
 
 /// What a program's tool changes come to with the rack as it stands: how many the rack makes, the
 /// ones part by hand, and the ones left to do by hand. An error if one of them would be refused.
-pub fn check_program(s: &AtcSettings, state: &AtcState, loaded: u32, changes: &[(usize, u32)]) -> Result<ProgramChanges, String> {
+///
+/// `end`: the line of the program's M2/M30, if it reaches one ([`program_end`]): with "put the tool
+/// away at the end of a program" on, the tool in the spindle there goes back into its pocket.
+pub fn check_program(s: &AtcSettings, state: &AtcState, loaded: u32, changes: &[(usize, u32)], end: Option<usize>) -> Result<ProgramChanges, String> {
     let mut state = state.clone();
     let mut loaded = loaded;
     let mut out = ProgramChanges::default();
@@ -605,7 +633,23 @@ pub fn check_program(s: &AtcSettings, state: &AtcState, loaded: u32, changes: &[
         }
         d.follow(&mut state, &mut loaded, tool);
     }
+    if let Some(line) = end {
+        out.put_away = put_away_at_end(s, &state, loaded).map(|t| (line, t));
+    }
     Ok(out)
+}
+
+/// The tool the rack puts away at a program's own end, if any: with the rack and the setting on, the
+/// tool in the spindle when it has a pocket the rack can put it into. A tool with no pocket (the probe),
+/// an unknown spindle, or anything the rack would refuse: nothing, it stays in the spindle.
+pub fn put_away_at_end(s: &AtcSettings, state: &AtcState, loaded: u32) -> Option<u32> {
+    if !s.enabled || !s.put_away_at_end || loaded == 0 {
+        return None;
+    }
+    match decide(s, state, loaded, 0) {
+        Decision::Auto { drop: Some(t), pick: None } => Some(t),
+        _ => None,
+    }
 }
 
 /// One move of a change, for the preview and for checking: machine X, Y, Z of its end.
@@ -762,7 +806,7 @@ mod tests {
         assert_eq!(changes, [(1, 1), (4, 2), (6, 7), (7, 1), (9, 0)]);
         let s = rack();
         let st = AtcState { in_pocket: [1, 2, 99].into(), spindle_empty: true, ..Default::default() };
-        let p = check_program(&s, &st, 0, &changes).unwrap();
+        let p = check_program(&s, &st, 0, &changes, None).unwrap();
         // T1 and T2 by the rack; T2 into the rack and T7 in by hand; T7 out by hand and T1 from the
         // rack; T0 puts T1 away
         assert_eq!(p.auto, 3);
@@ -771,12 +815,38 @@ mod tests {
         assert_eq!(p.mixed[0].2, "T2 into the rack, then T7 in by hand");
         assert_eq!(p.mixed[1].2, "T7 out by hand, then T1 from the rack");
         // the probe to a rack tool and back, then T0 with the probe in: by hand
-        let p = check_program(&s, &AtcState { in_pocket: [1, 2].into(), spindle_empty: true, ..Default::default() }, 0, &[(0, 7), (1, 1), (2, 7), (3, 0)]).unwrap();
+        let p = check_program(&s, &AtcState { in_pocket: [1, 2].into(), spindle_empty: true, ..Default::default() }, 0, &[(0, 7), (1, 1), (2, 7), (3, 0)], None).unwrap();
         assert_eq!((p.auto, p.mixed.len()), (0, 2));
         assert_eq!(p.hand.iter().map(|h| (h.0, h.1)).collect::<Vec<_>>(), [(0, 7), (3, 0)]);
         // T1 both in the spindle and marked in its pocket: refused before the program starts
         let bad = AtcState { in_pocket: [1, 2].into(), ..Default::default() };
-        assert!(check_program(&s, &bad, 1, &changes[1..]).unwrap_err().contains("line 5"));
+        assert!(check_program(&s, &bad, 1, &changes[1..], None).unwrap_err().contains("line 5"));
+    }
+
+    #[test]
+    fn the_tool_in_the_spindle_at_the_end_is_put_away_if_it_has_a_pocket() {
+        let text = "T1 M6\nG0 X0 ; M30 in a comment\n(M2 here too)\nT2 M6\nM30\nM2";
+        assert_eq!(program_end(text), Some(4));
+        assert_eq!(program_end("T1 M6\nG0 X0\nM300"), None);
+        let s = rack();
+        let st = AtcState { in_pocket: [1, 2].into(), spindle_empty: true, ..Default::default() };
+        let p = check_program(&s, &st, 0, &tool_changes(text), program_end(text)).unwrap();
+        assert_eq!((p.auto, p.put_away), (2, Some((4, 2))));
+        assert!(p.summary().unwrap().ends_with("; T2 put away at the end (line 5)"), "{:?}", p.summary());
+        // no M2/M30, the setting off, or the probe (no pocket) in the spindle at the end: nothing
+        assert_eq!(check_program(&s, &st, 0, &[(0, 1)], None).unwrap().put_away, None);
+        let off = AtcSettings { put_away_at_end: false, ..rack() };
+        assert_eq!(check_program(&off, &st, 0, &[(0, 1)], Some(1)).unwrap().put_away, None);
+        assert_eq!(check_program(&s, &st, 0, &[(0, 1), (1, 7)], Some(2)).unwrap().put_away, None);
+        // nothing known about the spindle, or its tool's pocket marked full: left alone
+        let unknown = AtcState { in_pocket: [1, 2].into(), ..Default::default() };
+        assert_eq!(put_away_at_end(&s, &unknown, 0), None);
+        assert_eq!(put_away_at_end(&s, &AtcState { in_pocket: [1].into(), ..Default::default() }, 1), None);
+        assert_eq!(put_away_at_end(&s, &AtcState::default(), 1), Some(1));
+        // on unless switched off, and an old machine.json without the key gets it on too
+        assert!(AtcSettings::default().put_away_at_end);
+        let old: AtcSettings = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+        assert!(old.put_away_at_end);
     }
 
     #[test]

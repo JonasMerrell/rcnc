@@ -657,6 +657,8 @@ pub struct Interpreter {
     pc: usize,
     stack: Vec<Frame>,
     finished: bool,
+    /// An M2 or M30 has run since the last rewind (not just the end of the text).
+    ended_by_m2_m30: bool,
     pub params: Params,
     pub state: ModalState,
     /// Current machine position.
@@ -718,6 +720,7 @@ impl Interpreter {
             pc: 0,
             stack: Vec::new(),
             finished: false,
+            ended_by_m2_m30: false,
             params: Params::default(),
             state: ModalState::default(),
             position: [0.0; 6],
@@ -839,6 +842,7 @@ impl Interpreter {
         self.macro_rest.clear();
         self.macro_depth = 0;
         self.finished = false;
+        self.ended_by_m2_m30 = false;
         self.window = None;
     }
 
@@ -955,6 +959,12 @@ impl Interpreter {
     /// Next line to execute.
     pub fn pc(&self) -> usize {
         self.pc
+    }
+
+    /// The program ended at an M2 or M30 it ran, rather than by running out of lines (or a window's
+    /// epilogue; check [`Interpreter::window`] for that).
+    pub fn ended_by_m2_m30(&self) -> bool {
+        self.ended_by_m2_m30
     }
 
     pub fn is_finished(&self) -> bool {
@@ -1471,6 +1481,7 @@ impl Interpreter {
     }
 
     fn end_program(&mut self) {
+        self.ended_by_m2_m30 = true;
         // M2/M30 reset these modes, as in Mach3.
         self.params.set_axes(num::G92, [0.0; 6]);
         self.state.plane = Plane::XY;

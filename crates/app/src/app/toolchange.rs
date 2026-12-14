@@ -69,6 +69,7 @@ impl App {
         let loading = tc.stage == ToolChangeStage::Loading;
         let from = if tc.from == 0 { "T?".to_string() } else { format!("T{}", tc.from) };
         let how = match &tc.auto {
+            Some(a) if a.at_end => "   ·   PUT AWAY BY THE RACK AT THE END OF THE PROGRAM",
             Some(a) if a.hand_out.is_some() || a.hand_in.is_some() => "   ·   PART BY HAND, PART BY THE RACK",
             Some(_) => "   ·   BY THE RACK",
             None => "",
@@ -152,7 +153,8 @@ impl App {
                     row(6, "Measure it twice on the tool setter".to_string(), measure_now, who(false));
                 }
                 if tc.return_to_start {
-                    row(7, "Go back and carry on with the program".to_string(), true, who(false));
+                    let text = if auto.at_end { "Go back over where the program ended, Z up" } else { "Go back and carry on with the program" };
+                    row(7, text.to_string(), true, who(false));
                 }
             }
             None => {

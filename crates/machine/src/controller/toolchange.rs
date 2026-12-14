@@ -55,6 +55,8 @@ pub struct AutoChangeView {
     pub hand_out: Option<u32>,
     /// Part by hand: the operator puts this tool (it has no pocket) in after the rack's drop-off.
     pub hand_in: Option<u32>,
+    /// The tool put away at the end of the program (it has finished), not at an M6.
+    pub at_end: bool,
 }
 
 /// What the UI shows while a tool change runs.
@@ -368,7 +370,7 @@ impl Controller {
             } else {
                 self.info("Staying at the safe height: going back to the same work Z would go lower than where the change began");
             }
-        } else {
+        } else if view.to != 0 {
             // An unmeasured tool may be longer than the last: stay at the safe
             // height and let the program's own moves bring it down.
             self.info("The new tool wasn't measured: staying at the safe height");

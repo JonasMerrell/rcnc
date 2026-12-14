@@ -183,3 +183,76 @@ fn an_estop_mid_op_gives_the_true_last_line_done_and_where_to_restart() {
     assert_eq!(list[0]["result"], "no end recorded");
     let _ = std::fs::remove_dir_all(&d.dir);
 }
+
+/// A program with a rack tool change on the simulator's demo rack, recorded: (journal records, the
+/// controller's log, its mode at the end). `stuck`: how far each release unscrews the nut (Z steps),
+/// for releases that fail.
+fn rack_run(name: &str, stuck: &[i64]) -> (Vec<Value>, Vec<String>, Mode) {
+    let dir = temp(name);
+    let clock = Arc::new(ManualClock::default());
+    let mut config = machine::sim::dmc2_sim_config();
+    machine::sim::add_demo_rack(&mut config);
+    let mut sim = Simulator::new(clock.clone());
+    let rack = sim.add_rack(&config, &[(1, 5.0), (2, 8.0)]);
+    rack.lock().unwrap().stuck.extend(stuck.iter().copied());
+    let mut c = Controller::new(config, Box::new(sim), clock.clone());
+    c.handle(Command::Connect);
+    c.handle(Command::Reset);
+    c.handle(Command::Home(None));
+    let mut t = 0.0;
+    while c.mode() != Mode::Idle || !c.snapshot().homed[2] {
+        clock.advance(0.005);
+        t += 0.005;
+        c.update();
+        assert!(t < 600.0, "homing");
+    }
+    c.handle(Command::AtcSetPocket { tool: 1, full: true });
+    c.handle(Command::AtcSetPocket { tool: 2, full: true });
+    c.handle(Command::AtcSetSpindle { tool: 0, empty: true });
+    let base = 1_795_980_000.0;
+    let mut rec = Recorder::new(Some(dir.clone()), "test");
+    rec.observe(Arc::new(c.snapshot()), base + t);
+    c.handle(Command::Load { name: format!("{name}.nc"), text: "G21 G90\nT1 M6\nG4 P0.2\nM30\n".into() });
+    c.handle(Command::CycleStart);
+    let mut started = false;
+    loop {
+        clock.advance(0.005);
+        t += 0.005;
+        c.update();
+        let s = c.snapshot();
+        started |= s.mode == Mode::Running;
+        let done = started && matches!(s.mode, Mode::Idle | Mode::Alarm);
+        rec.observe(Arc::new(s), base + t);
+        if done {
+            break;
+        }
+        assert!(t < 1200.0, "still running: {:?}", c.snapshot().log);
+    }
+    rec.tick(base + t + 5.0);
+    let jsonl = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).find(|f| f.ends_with(".jsonl")).expect("a journal");
+    let records = journal::read(&dir.join(&jsonl)).unwrap().records;
+    let s = c.snapshot();
+    let _ = std::fs::remove_dir_all(&dir);
+    (records, s.log.iter().cloned().collect(), s.mode)
+}
+
+#[test]
+fn the_tool_put_away_at_the_end_is_in_the_journal_and_the_run_is_completed() {
+    let (r, log, mode) = rack_run("put-away", &[]);
+    assert_eq!(mode, Mode::Idle, "{log:?}");
+    let end = r.last().unwrap();
+    assert_eq!(end["ev"], "run_end");
+    assert_eq!(end["result"], "completed", "{end}");
+    let texts: Vec<&str> = of(&r, "log").iter().filter_map(|e| e["text"].as_str()).collect();
+    let finished = texts.iter().position(|t| *t == "Program finished").expect("finished");
+    let away = texts.iter().position(|t| t.contains("T1 is in its pocket; the spindle is empty")).unwrap_or_else(|| panic!("{texts:?}"));
+    assert!(finished < away, "the put-away comes after the program's end: {texts:?}");
+
+    // the release fails twice: an alarm after the program's end, and the run still counts as completed
+    let (r, log, mode) = rack_run("put-away-fails", &[400, 400, 400]);
+    assert_eq!(mode, Mode::Alarm, "{log:?}");
+    assert!(log.iter().any(|l| l.contains("Tool change failed: T1 is still in the spindle after 2 releases")), "{log:?}");
+    let end = r.last().unwrap();
+    assert_eq!(end["result"], "completed", "{end}");
+    assert!(end["message"].as_str().is_some_and(|m| m.starts_with("the program finished; after it: Tool change failed")), "{end}");
+}
