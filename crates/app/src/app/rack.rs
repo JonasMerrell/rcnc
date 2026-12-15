@@ -20,6 +20,10 @@ impl App {
             .checkbox(&mut c.atc.enabled, "M6 changes tools in the rack by itself when both tools have a pocket")
             .on_hover_text("Between a rack tool and one without a pocket (the touch probe), the rack does its half and you do the other at the change position: take the old tool out, or put the new one in. Set the pockets up first: turning this on checks them.")
             .changed();
+        changed |= ui
+            .add_enabled(c.atc.enabled, egui::Checkbox::new(&mut c.atc.put_away_at_end, "Put the tool away at the end of a program"))
+            .on_hover_text("At the program's own M2/M30 the rack puts the tool in the spindle into its pocket and checks the spindle is empty, so the next program starts with a pickup. Not after Stop, an alarm, an air cut, MDI or \"only this op\"; the probe or a tool with no pocket stays in.")
+            .changed();
         if !c.spindle_reversible {
             ui.label(RichText::new("The release needs the spindle to run in reverse: wire the reverse output (pin 12 to the VFD's REV terminal) and tick \"Spindle can run in reverse\" on the Settings page.").size(12.0).color(AMBER));
         }
@@ -124,6 +128,7 @@ impl App {
             auto: self.toolpath.rack_changes,
             mixed: self.toolpath.mixed_changes.clone(),
             hand: self.toolpath.hand_changes.clone(),
+            put_away: self.toolpath.put_away,
         };
         if changes.summary().is_some() {
             ui.label(RichText::new(format!("This program: {} change{} by the rack by itself", changes.auto, if changes.auto == 1 { "" } else { "s" })).color(MUTED));
@@ -133,6 +138,9 @@ impl App {
                 let why = if why.is_empty() { String::new() } else { format!(": {why}") };
                 (*line, format!("T{tool} (line {}): by hand{why}", line + 1), MUTED)
             }));
+            if let Some((line, tool)) = changes.put_away {
+                others.push((line, format!("T{tool} (line {}): put away by the rack at the end of the program", line + 1), MUTED));
+            }
             others.sort_by_key(|o| o.0);
             for (_, text, color) in others {
                 ui.label(RichText::new(format!("  {text}")).color(color));

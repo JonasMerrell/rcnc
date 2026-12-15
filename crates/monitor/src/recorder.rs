@@ -190,8 +190,12 @@ impl Recorder {
             }
         }
         if self.run.is_some() {
+            // after "Program finished" the job is done: what follows (the tool rack putting the tool away)
+            // can still fail, but the run stays completed, with the alarm as its message
+            let finished = self.run.as_ref().is_some_and(|r| r.finished);
             let ended = match snap.mode {
-                Mode::Idle => Some(if self.run.as_ref().is_some_and(|r| r.finished) { "completed" } else { "stopped" }),
+                Mode::Idle => Some(if finished { "completed" } else { "stopped" }),
+                Mode::Alarm | Mode::EStop | Mode::Disconnected if finished => Some("completed"),
                 Mode::Alarm => Some("alarm"),
                 Mode::EStop => Some("estop"),
                 Mode::Disconnected => Some("disconnected"),
@@ -200,6 +204,9 @@ impl Recorder {
             if let Some(result) = ended {
                 let message = match result {
                     "alarm" | "estop" | "disconnected" => snap.alarm.clone(),
+                    "completed" if snap.mode != Mode::Idle => {
+                        Some(format!("the program finished; after it: {}", snap.alarm.clone().unwrap_or_else(|| format!("{:?}", snap.mode))))
+                    }
                     "stopped" => Some("stopped before the end (Stop, or a run that ended early)".into()),
                     _ => None,
                 };

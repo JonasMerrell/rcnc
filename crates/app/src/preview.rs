@@ -28,6 +28,30 @@ pub struct Toolpath {
     pub rack_changes: usize,
     pub mixed_changes: Vec<(usize, u32, String)>,
     pub hand_changes: Vec<(usize, u32, String)>,
+    /// The tool the rack puts away at the program's M2/M30 (line, tool).
+    pub put_away: Option<(usize, u32)>,
+}
+
+/// The rack's moves of a change (`drop` put away, `pick` fetched) from `pos` (machine), drawn in work
+/// coordinates, ending back over where it started, still up.
+fn rack_moves(r: &machine::runfrom::RackSetup, drop: Option<u32>, pick: Option<u32>, pos: Axes, work: &dyn Fn(&Axes) -> [f64; 3], line: usize, out: &mut Vec<PathSeg>) {
+    if drop.is_none() && pick.is_none() {
+        return;
+    }
+    let start = [pos[0], pos[1], pos[2]];
+    let mut from = start;
+    for m in machine::atc::plan(&r.settings, drop, pick, start, r.travel_feed) {
+        let (mut a, mut b) = (pos, pos);
+        a[..3].copy_from_slice(&from);
+        b[..3].copy_from_slice(&m.to);
+        out.push(PathSeg { a: work(&a), b: work(&b), rapid: false, line });
+        from = m.to;
+    }
+    let mut a = pos;
+    a[..3].copy_from_slice(&from);
+    let mut b = pos;
+    b[2] = from[2];
+    out.push(PathSeg { a: work(&a), b: work(&b), rapid: false, line });
 }
 
 /// What the controller knows that changes how a program runs: tools,
@@ -98,9 +122,17 @@ impl Toolpath {
                 if let Op::Probe { to, .. } = op {
                     interp.probe_result(*to);
                 }
+                // at the program's own M2/M30 the rack puts the tool away (with that setting on)
+                if let (Op::ProgramEnd, Some(r), true) = (op, rack.as_mut(), interp.ended_by_m2_m30()) {
+                    if let Some(t) = machine::atc::put_away_at_end(&r.settings, &r.state, r.loaded) {
+                        rack_moves(r, Some(t), None, pos, &work, step.line, &mut rack_segs);
+                        path.put_away = Some((step.line, t));
+                        machine::atc::Decision::Auto { drop: Some(t), pick: None }.follow(&mut r.state, &mut r.loaded, 0);
+                    }
+                }
                 if let (Op::ToolChange { tool }, Some(r)) = (op, rack.as_mut()) {
                     // follow the change as the controller would decide it, from what it knows now
-                    use machine::atc::{decide, plan, Decision};
+                    use machine::atc::{decide, Decision};
                     if *tool != 0 && *tool == r.loaded {
                         continue;
                     }
@@ -109,25 +141,9 @@ impl Toolpath {
                         path.error = Some(format!("line {}: tool change to T{tool}: {why}", step.line + 1));
                         break;
                     }
+                    // the rack's part of the change (a hand part is at the change position, not drawn)
                     let (drop, pick) = d.rack_part();
-                    if drop.is_some() || pick.is_some() {
-                        // the rack's part of the change (a hand part is at the change position, not drawn)
-                        let start = [pos[0], pos[1], pos[2]];
-                        let mut from = start;
-                        for m in plan(&r.settings, drop, pick, start, r.travel_feed) {
-                            let (mut a, mut b) = (pos, pos);
-                            a[..3].copy_from_slice(&from);
-                            b[..3].copy_from_slice(&m.to);
-                            rack_segs.push(PathSeg { a: work(&a), b: work(&b), rapid: false, line: step.line });
-                            from = m.to;
-                        }
-                        // and back over where it started, still up
-                        let mut a = pos;
-                        a[..3].copy_from_slice(&from);
-                        let mut b = pos;
-                        b[2] = from[2];
-                        rack_segs.push(PathSeg { a: work(&a), b: work(&b), rapid: false, line: step.line });
-                    }
+                    rack_moves(r, drop, pick, pos, &work, step.line, &mut rack_segs);
                     match &d {
                         Decision::Auto { .. } => path.rack_changes += 1,
                         Decision::HandOut { .. } | Decision::HandIn { .. } => path.mixed_changes.push((step.line, *tool, d.mixed_text().unwrap_or_default())),
@@ -615,6 +631,23 @@ mod tests {
         assert!(at(100.0, -83.0) && at(140.0, -83.0));
         // ... but the extent stays the part's: X 10 to 40, not the rack at X 140, Y 500
         assert!(path.max[0] <= 40.0 + 1e-9 && path.max[1] <= 300.0 + 1e-9, "{:?}", path.max);
+    }
+
+    #[test]
+    fn the_preview_puts_the_tool_away_at_the_end() {
+        let mut setup = rack_setup();
+        let text = "G53 G0 X10 Y300 Z-20\nT2 M6\nG53 G1 X20 F500\nM30";
+        let path = Toolpath::build(text, &setup);
+        assert_eq!(path.error, None);
+        assert_eq!((path.rack_changes, path.put_away), (1, Some((3, 2))));
+        // the release over pocket 2 is drawn: down to the release bottom, reverse
+        let l = setup.rack.as_ref().unwrap().settings.levels(&setup.rack.as_ref().unwrap().settings.pockets[1]);
+        assert!(path.segs.iter().any(|s| (s.b[0] - 140.0).abs() < 1e-6 && (s.b[2] - l.release_bottom).abs() < 1e-6 && s.line == 3));
+        // with the setting off, or no M30: none
+        setup.rack.as_mut().unwrap().settings.put_away_at_end = false;
+        assert_eq!(Toolpath::build(text, &setup).put_away, None);
+        setup.rack.as_mut().unwrap().settings.put_away_at_end = true;
+        assert_eq!(Toolpath::build("T2 M6\nG53 G1 X20 F500", &setup).put_away, None);
     }
 
     #[test]

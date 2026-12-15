@@ -198,7 +198,7 @@ impl Controller {
                 problem: None,
                 measured_stickout: None,
                 checks: hand_in.and_then(|t| self.probe_checks_for(t, line)),
-                auto: Some(AutoChangeView { drop, pick, attempt: 0, hand_out, hand_in }),
+                auto: Some(AutoChangeView { drop, pick, attempt: 0, hand_out, hand_in, at_end: false }),
             },
             start,
             z_offset: self.interp.program_offset()[2],
@@ -659,6 +659,8 @@ mod tests {
             clearance_z: at(2, 125.0),
             // near the Y home end: approached from below
             approach_dy: -45.0,
+            // the tests of the end-of-program put-away turn it on (`put_away_config`)
+            put_away_at_end: false,
             ..Default::default()
         };
         c.atc = atc;
@@ -969,6 +971,13 @@ mod tests {
         c.atc.validate(&c).unwrap();
     }
 
+    /// The test rack with "put the tool away at the end of a program" on, as it is by default.
+    fn put_away_config() -> MachineConfig {
+        let mut c = rack_config();
+        c.atc.put_away_at_end = true;
+        c
+    }
+
     /// The rack without the probe's pocket: T99 (the touch probe) is changed by hand, T1 and T2 by the rack.
     fn probe_by_hand_config() -> MachineConfig {
         let mut c = rack_config();
@@ -1218,6 +1227,122 @@ mod tests {
         assert_eq!(s.log.iter().filter(|l| l.contains("Tool touched off")).count(), 3, "{:?}", s.log);
         assert!(s.atc.spindle_empty && s.loaded_tool == 0);
         assert_eq!(s.atc.in_pocket.iter().copied().collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn the_tool_is_put_away_at_the_end_of_a_program() {
+        let (mut c, clock, rack) = setup_with(put_away_config(), &[(1, 5.0), (2, 12.0)], None, |_| {});
+        // the spindle and coolant on at the end: the program's own end turns them off, then the put-away
+        run_program(&mut c, &clock, "T1 M6\nG0 Z100\nT2 M6\nG0 Z100\nM3 S9000\nM8\nG0 X20\nM30");
+        let s = c.snapshot();
+        assert_eq!(s.mode, Mode::Idle, "{:?}", s.log);
+        let finished = s.log.iter().position(|l| l == "Program finished").unwrap_or_else(|| panic!("{:?}", s.log));
+        let away = s.log.iter().position(|l| l.contains("Tool rack: putting T2 away at the end of the program")).unwrap_or_else(|| panic!("{:?}", s.log));
+        assert!(!logged(&c, "carry on"), "{:?}", s.log);
+        assert!(finished < away, "{:?}", s.log);
+        assert!(logged(&c, "T2 is in its pocket; the spindle is empty"), "{:?}", s.log);
+        assert!(logged(&c, "Tool rack: 2 tool changes by the rack; T2 put away at the end (line 8)"), "{:?}", s.log);
+        assert!(!logged(&c, "staying at the safe height"), "{:?}", s.log);
+        let r = rack.lock().unwrap();
+        assert!(r.crashes.is_empty(), "{:?}", r.crashes);
+        assert_eq!(r.events.last().unwrap(), "T2 released into pocket 1 at 3000 rpm");
+        assert!(r.held.is_none());
+        // ready for the next program: empty spindle, both tools home; spindle and coolant off, Z up
+        assert!(s.atc.spindle_empty && s.loaded_tool == 0);
+        assert_eq!(s.atc.in_pocket.iter().copied().collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(s.spindle, gcode::Spindle::Off);
+        assert!(!s.flood && !s.mist);
+        assert!(s.machine[2] >= c.config.atc.clearance_z - 0.01, "{:?}", s.machine);
+        assert!(s.tool_change.is_none());
+        assert_eq!(s.tool, 0, "the selected tool shown is none, as after T0");
+        // the next program starts with a pickup by the rack
+        drop(r);
+        run_program(&mut c, &clock, "T2 M6\nG0 Z100\nM30");
+        assert_eq!(rack.lock().unwrap().events.iter().filter(|e| e.starts_with("T2 threaded on")).count(), 2);
+        assert!(c.snapshot().atc.spindle_empty, "put away again");
+    }
+
+    #[test]
+    fn nothing_is_put_away_after_stop_an_air_cut_or_mdi_or_with_the_setting_off() {
+        let ends_with_t1 = |c: &Controller| c.snapshot().loaded_tool == 1 && c.snapshot().atc.in_pocket.is_empty();
+        // the setting off (as in the other tests)
+        let (mut c, clock, _) = setup(&[(1, 5.0)], None, |_| {});
+        run_program(&mut c, &clock, "T1 M6\nG0 Z100\nM30");
+        assert!(logged(&c, "Program finished") && ends_with_t1(&c), "{:?}", c.snapshot().log);
+        // an air cut: the real run follows with the same tool
+        let (mut c, clock, _) = setup_with(put_away_config(), &[(1, 5.0)], None, |_| {});
+        c.handle(Command::SetAirCut(Some(25.0)));
+        run_program(&mut c, &clock, "T1 M6\nG0 Z80\nM30");
+        assert!(logged(&c, "Program finished") && ends_with_t1(&c), "{:?}", c.snapshot().log);
+        assert!(logged(&c, "Tool rack: T1 stays in the spindle after an air cut"), "{:?}", c.snapshot().log);
+        // no M2/M30: the text just runs out
+        let (mut c, clock, _) = setup_with(put_away_config(), &[(1, 5.0)], None, |_| {});
+        run_program(&mut c, &clock, "T1 M6\nG0 Z100");
+        assert!(logged(&c, "Program finished") && ends_with_t1(&c), "{:?}", c.snapshot().log);
+        // MDI
+        let (mut c, clock, _) = setup_with(put_away_config(), &[(1, 5.0)], None, |_| {});
+        c.handle(Command::Mdi("T1 M6".into()));
+        run(&mut c, &clock, 600.0, |c| c.mode() == Mode::Idle);
+        c.handle(Command::Mdi("M30".into()));
+        run(&mut c, &clock, 60.0, |c| c.mode() == Mode::Idle);
+        assert!(ends_with_t1(&c), "{:?}", c.snapshot().log);
+        // Stop before the end
+        let (mut c, clock, _) = setup_with(put_away_config(), &[(1, 5.0)], None, |_| {});
+        c.handle(Command::Load { name: "t".into(), text: "T1 M6\nG0 Z100\nM0\nM30".into() });
+        c.handle(Command::CycleStart);
+        run(&mut c, &clock, 900.0, |c| c.snapshot().paused.is_some());
+        c.handle(Command::Stop);
+        run(&mut c, &clock, 60.0, |c| c.mode() == Mode::Idle);
+        assert!(!logged(&c, "Program finished") && ends_with_t1(&c), "{:?}", c.snapshot().log);
+    }
+
+    #[test]
+    fn the_probe_or_a_tool_without_a_pocket_stays_in_the_spindle_at_the_end() {
+        let mut config = probe_by_hand_config();
+        config.atc.put_away_at_end = true;
+        let (mut c, clock, rack) = setup_with(config, &[(1, 5.0)], Some((99, 20.0)), |_| {});
+        run_program(&mut c, &clock, "G4 P0.1\nM30");
+        let s = c.snapshot();
+        assert_eq!(s.mode, Mode::Idle, "{:?}", s.log);
+        assert!(logged(&c, "Program finished") && s.loaded_tool == 99, "{:?}", s.log);
+        assert!(s.tool_change.is_none() && !logged(&c, "away at the end"), "never a prompt: {:?}", s.log);
+        assert!(rack.lock().unwrap().events.is_empty());
+    }
+
+    #[test]
+    fn a_put_away_that_fails_raises_the_change_alarm_after_the_program_finished() {
+        let (mut c, clock, rack) = setup_with(put_away_config(), &[(1, 5.0)], None, |r| r.stuck.extend([400, 400, 400]));
+        run_program(&mut c, &clock, "T1 M6\nG0 Z100\nM30");
+        let s = c.snapshot();
+        assert_eq!(s.mode, Mode::Alarm, "{:?}", s.log);
+        assert!(logged(&c, "Program finished"), "{:?}", s.log);
+        let alarm = s.alarm.unwrap();
+        assert!(alarm.contains("Tool change failed: T1 is still in the spindle after 2 releases"), "{alarm}");
+        assert!(alarm.contains("set the rack right on the Tools page"), "{alarm}");
+        assert_eq!(s.spindle, gcode::Spindle::Off);
+        assert!(s.machine[2] >= c.config.atc.clearance_z - 0.01, "{:?}", s.machine);
+        assert!(!s.atc.spindle_empty && s.loaded_tool == 0);
+        assert!(rack.lock().unwrap().crashes.is_empty());
+    }
+
+    #[test]
+    fn a_start_from_an_op_puts_the_tool_away_and_only_this_op_does_not() {
+        let text = "(T1 op)\nT1 M6\nG0 Z100\nG0 X10\n(T2 op)\nT2 M6\nG0 Z100\nG0 X20\nM30";
+        let window = |c: &mut Controller, clock: &ManualClock, stop: Option<usize>, epilogue: Vec<String>| {
+            c.handle(Command::Load { name: "t".into(), text: text.into() });
+            let from = crate::runfrom::RunFrom { program: c.program.clone(), start: 4, stop, preamble: vec![], epilogue, loaded_tool: c.loaded_tool };
+            c.handle(Command::RunFrom(Box::new(from)));
+            run(c, clock, 900.0, |c| matches!(c.mode(), Mode::Idle | Mode::Alarm));
+        };
+        // from the T2 op to the program's own M30
+        let (mut c, clock, _) = setup_with(put_away_config(), &[(1, 5.0), (2, 12.0)], None, |_| {});
+        window(&mut c, &clock, None, vec![]);
+        assert!(logged(&c, "Program finished") && logged(&c, "T2 is in its pocket; the spindle is empty"), "{:?}", c.snapshot().log);
+        // only the T2 op: it ends with an M30 rcnc adds, and T2 stays in for the next try
+        let (mut c, clock, _) = setup_with(put_away_config(), &[(1, 5.0), (2, 12.0)], None, |_| {});
+        window(&mut c, &clock, Some(8), vec!["G53 G0 Z0".into(), "M5".into(), "M30".into()]);
+        let s = c.snapshot();
+        assert!(logged(&c, "Program finished") && s.loaded_tool == 2, "{:?}", s.log);
     }
 
     #[test]

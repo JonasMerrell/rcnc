@@ -343,6 +343,8 @@ struct Exec {
     /// An error found while reading ahead: the moves before it still run,
     /// then the alarm is raised with the machine at rest.
     fault: Option<String>,
+    /// The program has finished (said so); what still runs is the rack putting the tool away.
+    finished: bool,
 }
 
 pub struct Controller {
@@ -1761,6 +1763,7 @@ impl Controller {
             line: 0,
             queued: 0,
             fault: None,
+            finished: false,
         });
         self.mode = Mode::Running;
     }
@@ -1815,7 +1818,9 @@ impl Controller {
                     // start a program one of whose changes it would have to refuse
                     if self.config.atc.enabled {
                         let changes = crate::atc::tool_changes(&self.program);
-                        match crate::atc::check_program(&self.config.atc, &self.atc, self.loaded_tool, &changes) {
+                        // the tool put away at the program's M2/M30 (not after an air cut)
+                        let end = crate::atc::program_end(&self.program).filter(|_| self.air_cut.is_none());
+                        match crate::atc::check_program(&self.config.atc, &self.atc, self.loaded_tool, &changes, end) {
                             Err(e) => return self.info(format!("Not started: {e}")),
                             Ok(p) => {
                                 if let Some(text) = p.summary() {
@@ -1850,6 +1855,7 @@ impl Controller {
             line: self.interp.pc(),
             queued: self.interp.pc(),
             fault: None,
+            finished: false,
         });
         self.mode = Mode::Running;
     }
@@ -2116,17 +2122,45 @@ impl Controller {
     }
 
     fn finish(&mut self) {
-        if let Some(Exec {
-            source: Source::Program,
-            ..
-        }) = &self.exec
-        {
+        if let Some(exec @ Exec { source: Source::Program, finished: false, .. }) = &mut self.exec {
+            exec.finished = true;
             self.info("Program finished");
+            // the job is done; the rack may still put the tool away, which the program waits for
+            if let Some(tool) = self.put_away_at_end() {
+                self.info(format!("Tool rack: putting T{tool} away at the end of the program, so the next one starts with the spindle empty"));
+                // as a programmed T0: the selected tool is none
+                self.interp.state.tool = 0;
+                self.start_atc_change(0, None);
+                if let Some(a) = self.tool_change.as_mut().and_then(|t| t.view.auto.as_mut()) {
+                    a.at_end = true;
+                }
+                // under way (the program ends when it's done), or refused with an alarm (the program
+                // still finished)
+                if self.mode != Mode::Running {
+                    return;
+                }
+            }
         }
         self.probe_checks = None;
         self.exec = None;
         self.mode = Mode::Idle;
         self.sync_position();
+    }
+
+    /// At the program's own end: the tool the rack puts away, if any. Only after an M2/M30 the program
+    /// ran (not "only this op", whose end rcnc adds; a start from an op runs to the program's own end),
+    /// not with the air cut offset (the real run usually follows with the same tool), and only a tool
+    /// with a pocket: the probe, or any tool with none, stays in the spindle with nothing asked.
+    fn put_away_at_end(&mut self) -> Option<u32> {
+        if !self.interp.ended_by_m2_m30() || self.interp.window().is_some_and(|(_, stop)| stop.is_some()) {
+            return None;
+        }
+        let tool = crate::atc::put_away_at_end(&self.config.atc, &self.atc, self.loaded_tool)?;
+        if self.air_cut.is_some() {
+            self.info(format!("Tool rack: T{tool} stays in the spindle after an air cut"));
+            return None;
+        }
+        Some(tool)
     }
 
     /// Pull ops into the planner until an action needs the machine stopped.

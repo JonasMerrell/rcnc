@@ -44,6 +44,28 @@ on. Treat that like a failed change.
 
 The thread-following moves keep their feed whatever the feed override says. The other moves obey it.
 
+## Putting the tool away at the end of a program
+
+With **Put the tool away at the end of a program** on (Tools > Tool rack; on by default, and only with
+**M6 changes tools in the rack by itself** on), a program that reaches its own **M2 or M30** ends with
+the tool in the spindle going back into its pocket, as `M6 T0` would: after the program's own end moves
+(spindle and coolant already off), Z up, the drop-off, the empty check on the setter, then back over
+where the program ended at the travel height (as any change that goes back to where it started). The spindle is left **Empty**, so the next program's first
+tool comes from the rack.
+
+- "Program finished" is said **before** the put-away: the job is done, and the run journal records it as
+  completed. A put-away that fails (a nut that won't release, the empty check finding the tool still
+  there) raises the same alarm as a failed change; the journal's run is still *completed*, with that
+  alarm as its message.
+- Not after Stop, Feed Hold, an alarm or Cancel (the program didn't reach its end), not for MDI, and not
+  for a program that just runs out of lines without M2/M30.
+- Not after an **air cut**: the real run usually follows with the same tool (rcnc says the tool stays in).
+- **Start from an op** runs to the program's own M30, so it puts the tool away; **only this op** ends with
+  an M30 rcnc adds, so it doesn't: the tool stays in for the next try.
+- The probe, or any tool with **no pocket**, stays in the spindle, with nothing asked. So does a tool
+  whose pocket is marked full, or anything when rcnc doesn't know what is in the spindle.
+- The program-start log and the Tools page say "T5 put away at the end", and the backplot draws it.
+
 ## Changes part by hand: a tool with no pocket
 
 With **M6 changes tools in the rack by itself** on, a change between a tool that has a pocket and one
@@ -144,6 +166,7 @@ Wiring and settings, in this order. Nothing here should be done with tools in th
 | Setting | Default | What it does |
 |---|---|---|
 | `enabled` | false | M6 uses the rack, and does the rack's half of a change to or from a tool with no pocket. |
+| `put_away_at_end` | true | At a program's own M2/M30 the tool in the spindle goes back into its pocket (not after an air cut or "only this op"). |
 | `pockets[]` `tool`, `x`, `y`, `seat_z`, `kind` | none | One row per pocket. `seat_z`: spindle Z with a fully screwed-on nut resting on the pocket floor. `kind`: `Tool` or `Probe`. |
 | `clearance_z` | 0 | Travel height to, from and along the rack. Z is raised to it, never lowered. |
 | `max_stickout` | 35 | Longest tool below the nut, for the clearance check (65 with the probe tower). |
