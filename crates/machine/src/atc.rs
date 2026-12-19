@@ -40,11 +40,23 @@ pub struct Pocket {
     /// Machine Z of the spindle with a fully screwed-on nut resting on the pocket's floor.
     pub seat_z: f64,
     pub kind: PocketKind,
+    /// Its position is a guess ("Add a pocket" stepped it along from the last one) until it is taught
+    /// or typed in. Only shown on the ATC page; left out of the file when false, so older files load
+    /// as they were.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub guessed: bool,
 }
 
 impl Default for Pocket {
     fn default() -> Self {
-        Pocket { tool: 0, x: 0.0, y: 0.0, seat_z: 0.0, kind: PocketKind::Tool }
+        Pocket { tool: 0, x: 0.0, y: 0.0, seat_z: 0.0, kind: PocketKind::Tool, guessed: false }
+    }
+}
+
+impl Pocket {
+    /// Its position has been taught (or typed in): not a guess, and not left at the machine origin.
+    pub fn taught(&self) -> bool {
+        !self.guessed && (self.x, self.y, self.seat_z) != (0.0, 0.0, 0.0)
     }
 }
 
@@ -422,7 +434,7 @@ pub fn decide(s: &AtcSettings, state: &AtcState, loaded: u32, to: u32) -> Decisi
     let have = s.pocket(loaded);
     if to == 0 {
         return match have {
-            Some(_) if state.in_pocket.contains(&loaded) => Decision::Refuse(format!("T{loaded}'s pocket is marked full, so T{loaded} can't be put away; correct the rack on the Tools page")),
+            Some(_) if state.in_pocket.contains(&loaded) => Decision::Refuse(format!("T{loaded}'s pocket is marked full, so T{loaded} can't be put away; correct the rack on the ATC page")),
             Some(_) => Decision::Auto { drop: Some(loaded), pick: None },
             None if empty => Decision::Manual(None),
             None => Decision::Manual(Some("the tool in the spindle has no pocket: take it out by hand".into())),
@@ -439,18 +451,18 @@ pub fn decide(s: &AtcSettings, state: &AtcState, loaded: u32, to: u32) -> Decisi
         };
     };
     if !state.in_pocket.contains(&to) {
-        return Decision::Manual(Some(format!("T{to} is not in its pocket (the rack has it marked empty): load it by hand, or correct the rack on the Tools page")));
+        return Decision::Manual(Some(format!("T{to} is not in its pocket (the rack has it marked empty): load it by hand, or correct the rack on the ATC page")));
     }
     if empty {
         return Decision::Auto { drop: None, pick: Some(to) };
     }
     if loaded == 0 {
-        return Decision::Manual(Some("rcnc doesn't know what is in the spindle: change by hand this once, or say what's in it on the Tools page".into()));
+        return Decision::Manual(Some("rcnc doesn't know what is in the spindle: change by hand this once, or say what's in it on the ATC page".into()));
     }
     match have {
         None => Decision::HandOut { out: loaded, pick: to },
         Some(_) if state.in_pocket.contains(&loaded) => Decision::Refuse(format!(
-            "T{loaded} is in the spindle but its pocket is marked full; correct the rack on the Tools page before changing tools"
+            "T{loaded} is in the spindle but its pocket is marked full; correct the rack on the ATC page before changing tools"
         )),
         Some(_) => Decision::Auto { drop: Some(loaded), pick: Some(to) },
     }
@@ -591,7 +603,7 @@ pub struct ProgramChanges {
 }
 
 impl ProgramChanges {
-    /// One line for the log or the Tools page, if the rack has anything to do with this program.
+    /// One line for the log or the ATC page, if the rack has anything to do with this program.
     pub fn summary(&self) -> Option<String> {
         if self.auto == 0 && self.mixed.is_empty() && self.hand.is_empty() && self.put_away.is_none() {
             return None;
@@ -717,12 +729,25 @@ mod tests {
             // this test rack is near the Y home switch (512), so it is approached from below
             approach_dy: -45.0,
             pockets: vec![
-                Pocket { tool: 1, x: 100.0, y: 500.0, seat_z: -80.0, kind: PocketKind::Tool },
-                Pocket { tool: 2, x: 140.0, y: 500.0, seat_z: -80.0, kind: PocketKind::Tool },
-                Pocket { tool: 99, x: 60.0, y: 500.0, seat_z: -50.0, kind: PocketKind::Probe },
+                Pocket { tool: 1, x: 100.0, y: 500.0, seat_z: -80.0, kind: PocketKind::Tool, guessed: false },
+                Pocket { tool: 2, x: 140.0, y: 500.0, seat_z: -80.0, kind: PocketKind::Tool, guessed: false },
+                Pocket { tool: 99, x: 60.0, y: 500.0, seat_z: -50.0, kind: PocketKind::Probe, guessed: false },
             ],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_pocket_from_an_older_file_loads_as_taught_and_saves_the_same() {
+        let old = r#"{"tool":3,"x":150.0,"y":20.0,"seat_z":-80.0,"kind":"Tool"}"#;
+        let p: Pocket = serde_json::from_str(old).unwrap();
+        assert!(p.taught() && !p.guessed);
+        assert_eq!(serde_json::to_string(&p).unwrap(), old);
+        // a stepped-along guess is not taught, nor is one left at the origin
+        assert!(!Pocket { guessed: true, ..p.clone() }.taught());
+        assert!(!Pocket::default().taught());
+        let guess = serde_json::to_string(&Pocket { guessed: true, ..p }).unwrap();
+        assert!(guess.contains(r#""guessed":true"#));
     }
 
     #[test]

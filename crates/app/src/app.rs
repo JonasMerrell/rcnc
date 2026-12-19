@@ -570,6 +570,9 @@ impl eframe::App for App {
             .frame(panel_frame().inner_margin(Margin::same(14)))
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    // six tabs on one row in the narrowest panel
+                    ui.spacing_mut().button_padding.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     for (tab, label) in Tab::ALL {
                         if ui.selectable_label(self.tab == tab, label).clicked() {
                             self.tab = tab;
@@ -580,6 +583,7 @@ impl eframe::App for App {
                 match self.tab {
                     Tab::Program => self.program(ui),
                     Tab::Tools => self.tools_page(ui),
+                    Tab::Atc => self.atc_page(ui),
                     Tab::Offsets => self.offsets_page(ui),
                     Tab::Probe => self.probe_page(ui),
                     Tab::Settings => self.settings_page(ui),
