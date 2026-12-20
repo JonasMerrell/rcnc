@@ -16,6 +16,7 @@ use crate::planner::{op_to_moves, Generator};
 use crate::sim::Clock;
 use crate::probing::{self, ProbeJob, Routine, Step};
 use crate::store::{self, SavedState};
+use crate::trip::{Trip, TripFilter};
 
 mod calibrate;
 mod probecal;
@@ -447,6 +448,8 @@ pub struct Controller {
     routine_resume: Option<(Axes, f64)>,
     /// The probe or guarded move running now, watched from the status polls.
     probe_watch: Option<ProbeWatch>,
+    /// Probe input glitches ridden through since start-up.
+    glitch_count: u32,
     macros: Arc<HashMap<u32, String>>,
     /// The board's line when the last program action ran, until the board reports another (it has
     /// played a move streamed since): before that its line is an old one.
@@ -528,6 +531,7 @@ impl Controller {
             jog_continuous: false,
             routine_resume: None,
             probe_watch: None,
+            glitch_count: 0,
             macros: Arc::new(HashMap::new()),
             board_line_after_action: None,
         }
@@ -677,7 +681,7 @@ impl Controller {
         &self.interp
     }
 
-    fn info(&mut self, msg: impl Into<String>) {
+    pub(crate) fn info(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
         if let Some(p) = &self.persist {
             store::append_log(&p.dir, &msg);
@@ -1183,7 +1187,8 @@ impl Controller {
     fn send_axis_move(&mut self, m: AxisMove) -> Result<(), String> {
         self.backend.axis_move(&m).map_err(|e| e.to_string())?;
         self.status.idle = false;
-        self.probe_watch = m.stop_on.map(|_| ProbeWatch::new(&m, self.status.position[m.axis]));
+        let (now, confirm) = (self.clock.now(), self.config.probing.trip_confirm_ms);
+        self.probe_watch = m.stop_on.map(|_| ProbeWatch::new(&m, self.status.position[m.axis], now, confirm));
         Ok(())
     }
 
@@ -1200,6 +1205,23 @@ impl Controller {
         match w.first_seen {
             None if touching => w.first_seen = Some(pos),
             None => w.last_clear = pos,
+            // On, then off again while the axis still moves: a glitch only these polls saw (the
+            // board didn't stop on it). It mustn't count as the touch, or the overrun check below.
+            Some(seen) if !touching && !self.status.idle => {
+                let t = self.clock.now() - w.started;
+                w.first_seen = None;
+                w.last_clear = pos;
+                w.glitches += 1;
+                let n = w.glitches;
+                let mm = seen as f64 / self.config.axes[w.axis].steps_per_unit;
+                let axis = AXIS_LETTERS[w.axis];
+                self.glitch_count += 1;
+                let total = self.glitch_count;
+                self.info(format!(
+                    "Probe: glitch {n} on this move ({total} since start-up): the input was on at {axis}{mm:.4}, {t:.3} s into the move, and off again with the board still moving (ignored)"
+                ));
+            }
+            Some(_) if !touching => {}
             Some(seen) => {
                 let past = (pos - seen) * w.dir;
                 if past > w.braking + PROBE_OVERRUN_SLACK {
@@ -1211,6 +1233,73 @@ impl Controller {
                     // Where it stopped is not where it touched: fail the probe.
                     self.hold_axis_move("the board did not stop on the probe input");
                 }
+            }
+        }
+    }
+
+    /// A probe move came to rest. If it stopped short of its end, the board
+    /// saw the probe input: count that as a touch only once the input has
+    /// read on continuously for `trip_confirm_ms` (holding `status.idle` off
+    /// meanwhile, so nothing takes the touch early). If it goes off again, the
+    /// stop was a glitch: log it and carry on with the rest of the move, up to
+    /// `max_glitches` times. The touch is where the board stopped, so the
+    /// confirm time adds nothing to it.
+    fn probe_settle(&mut self) {
+        if self.stopping.is_some() || !matches!(self.mode, Mode::Probing | Mode::Running) {
+            return self.probe_report();
+        }
+        let Some(mut w) = self.probe_watch else { return };
+        let now = self.clock.now();
+        let touching = self.config.probe.is_some_and(|p| p.is_active(self.status.inputs));
+        let pos = self.status.position[w.axis];
+        let short = (w.target - pos) * w.dir;
+        if short <= 0 {
+            // it ran its full length: no stop on the input to check
+            return self.probe_report();
+        }
+        let trip = match w.filter.sample(now, touching, pos) {
+            // off at the first reading at rest: the board stopped on something already gone
+            Trip::Clear => Trip::Glitch { at: pos, t: now, lasted: 0.0 },
+            t => t,
+        };
+        let axis = AXIS_LETTERS[w.axis];
+        let spu = self.config.axes[w.axis].steps_per_unit;
+        match trip {
+            Trip::Clear | Trip::Pending => {
+                self.probe_watch = Some(w);
+                self.status.idle = false;
+            }
+            Trip::Tripped { .. } => {
+                self.probe_watch = Some(w);
+                if w.glitches > 0 {
+                    let n = w.glitches;
+                    self.info(format!("Probe: touched {axis}{:.4} after riding through {n} glitch{}", pos as f64 / spu, if n == 1 { "" } else { "es" }));
+                }
+                self.probe_report();
+            }
+            Trip::Glitch { at, t, lasted } => {
+                w.glitches += 1;
+                w.filter.reset();
+                self.glitch_count += 1;
+                let (n, total) = (w.glitches, self.glitch_count);
+                let held = if lasted > 0.0 { format!("on for {:.0} ms at rest, then off", lasted * 1000.0) } else { "off again at rest".to_string() };
+                self.info(format!(
+                    "Probe: glitch {n} on this move ({total} since start-up): the board stopped at {axis}{:.4}, {:.3} s into the move, but the input was {held}",
+                    at as f64 / spu,
+                    t - w.started
+                ));
+                if n > self.config.probing.max_glitches {
+                    return self.hold_axis_move(&format!("a noisy probe input ({n} glitches on one move)"));
+                }
+                // carry on with the rest of the move, as it was sent
+                let mut m = w.m;
+                m.steps = short as u32;
+                if let Err(e) = self.backend.axis_move(&m) {
+                    return self.hold_axis_move(&format!("a failed resend ({e})"));
+                }
+                self.status.idle = false;
+                (w.first_seen, w.last_clear) = (None, pos);
+                self.probe_watch = Some(w);
             }
         }
     }
@@ -1238,6 +1327,7 @@ impl Controller {
         self.routine_waiting = false;
         self.routine_until = None;
         let _ = self.backend.abort();
+        self.probe_watch = None;
         self.sync_position();
         if let Some((start, z_offset)) = self.routine_resume.take() {
             if result.is_err() {
@@ -1481,6 +1571,8 @@ impl Controller {
     /// A single-axis move (a probe, homing, a probing or tool-change move)
     /// can't pause and resume; Feed Hold stops it and its job.
     fn hold_axis_move(&mut self, why: &str) {
+        // rcnc stops it: not a stop on the probe input to confirm or carry on from
+        self.probe_watch = None;
         match self.mode {
             Mode::Probing if !self.routine_waiting => {
                 let _ = self.backend.stop_axis_move();
@@ -1912,6 +2004,7 @@ impl Controller {
                 } else {
                     // Single-axis moves (including a G31/G38 probe in a program
                     // or MDI) stop with the board's own deceleration.
+                    self.probe_watch = None;
                     let _ = self.backend.stop_axis_move();
                     if let Some(exec) = &mut self.exec {
                         exec.exhausted = true;
@@ -2017,7 +2110,7 @@ impl Controller {
         self.probe_cal_watch();
         self.find_vise_watch();
         if self.status.idle {
-            self.probe_report();
+            self.probe_settle();
         }
         if let Some(deadline) = self.stopping {
             let at_rest = self.status.idle && self.generator.speed() == 0.0;
@@ -2662,6 +2755,7 @@ impl Controller {
     /// everything off, and wait in E-stop.
     fn recover(&mut self, what: &str) {
         let _ = self.backend.abort();
+        self.probe_watch = None;
         self.exec = None;
         self.clear_routine();
         self.generator.clear();
@@ -2709,17 +2803,33 @@ struct ProbeWatch {
     last_clear: i64,
     /// Position at the first poll with it on.
     first_seen: Option<i64>,
+    /// The move as sent, to carry on with after a glitch.
+    m: AxisMove,
+    /// Where the whole move ends, in steps.
+    target: i64,
+    /// When the move was first sent (s), for the glitch log.
+    started: f64,
+    /// Debounces the probe input once the axis is at rest.
+    filter: TripFilter,
+    /// Glitches ridden through so far on this move.
+    glitches: u32,
 }
 
 impl ProbeWatch {
-    fn new(m: &AxisMove, start: i64) -> Self {
+    fn new(m: &AxisMove, start: i64, now: f64, confirm_ms: f64) -> Self {
         let braking = if m.acceleration > 0.0 { m.velocity * m.velocity / (2.0 * m.acceleration) } else { 0.0 };
+        let dir = if m.positive { 1 } else { -1 };
         ProbeWatch {
             axis: m.axis,
-            dir: if m.positive { 1 } else { -1 },
+            dir,
             braking: braking.ceil() as i64,
             last_clear: start,
             first_seen: None,
+            m: *m,
+            target: start + dir * m.steps as i64,
+            started: now,
+            filter: TripFilter::from_ms(confirm_ms),
+            glitches: 0,
         }
     }
 }
@@ -4158,22 +4268,25 @@ mod tests {
     }
 
     #[test]
-    fn tool_change_measures_twice_and_uses_the_average() {
-        // The second reading is 2 steps (0.01 mm) higher: inside the 0.02 mm limit.
-        let (mut c, clock) = guided_setup_with(|sim| sim.world.touch_shifts = [0, 2].into(), |_| {});
+    fn tool_change_measures_three_times_and_uses_the_median() {
+        // After the first slow touch the setter reads 2 steps (0.01 mm) higher, then 2 more: the
+        // three slow touches are Z30, Z30.01 and Z30.02, inside the 0.02 mm limit.
+        let (mut c, clock) = guided_setup_with(|sim| sim.world.touch_shifts = [0, 2, 2].into(), |_| {});
         c.handle(Command::ToolChangeContinue { measure: Some(true) });
         run_tool_change_to(&mut c, &clock, None);
         let s = c.snapshot();
         assert_eq!(s.mode, Mode::Running, "{:?}", s.log);
         assert!(s.log.iter().any(|l| l.contains("Tool touched off")), "{:?}", s.log);
-        // Touches at machine Z30 and Z30.01: the average reads 13.31 on the setter.
-        assert!(close(s.machine[2] - s.work[2], 30.005 - 13.31), "{:?} {:?}", s.machine, s.work);
+        // The median, Z30.01, reads 13.31 on the setter.
+        assert!((s.machine[2] - s.work[2] - (30.01 - 13.31)).abs() < 1e-6, "{:?} {:?}", s.machine, s.work);
+        assert!(s.log.iter().any(|l| l.contains("Setter touches at Z 30.0000, 30.0100, 30.0200: spread 0.0200 mm, using Z30.0100")), "{:?}", s.log);
+        assert!(!s.log.iter().any(|l| l.contains("outlier")), "{:?}", s.log);
     }
 
     #[test]
     fn tool_change_pauses_when_the_readings_disagree_and_measures_again() {
-        // The second reading is 20 steps (0.1 mm) higher, then the setter holds still.
-        let (mut c, clock) = guided_setup_with(|sim| sim.world.touch_shifts = [0, 20].into(), |_| {});
+        // Each slow reading is 20 steps (0.1 mm) higher than the one before, then the setter holds still.
+        let (mut c, clock) = guided_setup_with(|sim| sim.world.touch_shifts = [0, 20, 20].into(), |_| {});
         let s = c.snapshot();
         let offset_before = s.machine[2] - s.work[2];
         c.handle(Command::ToolChangeContinue { measure: Some(true) });
@@ -4183,7 +4296,7 @@ mod tests {
         let s = c.snapshot();
         let t = s.tool_change.clone().unwrap();
         let problem = t.problem.expect("a reason for the pause");
-        assert!(problem.contains("differ by 0.100 mm (limit 0.020 mm)"), "{problem}");
+        assert!(problem.contains("differ by 0.200 mm (limit 0.020 mm)"), "{problem}");
         assert!(problem.contains("setter is clean"), "{problem}");
         assert!(close(s.machine[2], 120.0), "lifted off the setter: {:?}", s.machine);
         assert!(close(s.machine[2] - s.work[2], offset_before), "work Z untouched: {:?}", s.work);
@@ -4196,8 +4309,8 @@ mod tests {
         assert_eq!(s.mode, Mode::Running, "{:?}", s.log);
         assert!(s.log.iter().any(|l| l.contains("Measuring the tool again")), "{:?}", s.log);
         assert!(s.log.iter().any(|l| l.contains("Tool touched off")), "{:?}", s.log);
-        // The setter now sits 0.1 mm higher: machine Z30.1 reads 13.31.
-        assert!(close(s.machine[2] - s.work[2], 30.1 - 13.31), "{:?} {:?}", s.machine, s.work);
+        // The setter now sits 0.2 mm higher: machine Z30.2 reads 13.31.
+        assert!(close(s.machine[2] - s.work[2], 30.2 - 13.31), "{:?} {:?}", s.machine, s.work);
     }
 
     /// Probing sim with the setter at X50 Y50 (the sim table, machine Z30)
@@ -4240,8 +4353,8 @@ mod tests {
     }
 
     #[test]
-    fn set_z_checks_the_two_readings_too() {
-        let (mut c, clock) = probing_setup_with(|sim| sim.world.touch_shifts = [0, 20].into());
+    fn set_z_checks_the_readings_too() {
+        let (mut c, clock) = probing_setup_with(|sim| sim.world.touch_shifts = [0, 20, 20].into());
         let mut config = MachineConfig::dmc2();
         let st = &mut config.probing.setter;
         (st.x, st.y, st.travel_z) = (50.0, 50.0, 120.0);
@@ -4252,7 +4365,7 @@ mod tests {
         c.handle(Command::Probe(ProbeJob::SetZ(1)));
         run_until_idle(&mut c, &clock, 90.0);
         let s = c.snapshot();
-        assert!(s.log.iter().any(|l| l.contains("differ by 0.100 mm")), "{:?}", s.log);
+        assert!(s.log.iter().any(|l| l.contains("differ by 0.200 mm")), "{:?}", s.log);
         assert!(close(s.machine[2] - s.work[2], before.machine[2] - before.work[2]), "Z zero unchanged");
         assert_eq!(s.config.probing.setter.reference, "Table", "reference unchanged");
     }
@@ -4322,7 +4435,7 @@ mod tests {
 
     #[test]
     fn a_mismatch_can_be_cancelled() {
-        let (mut c, clock) = guided_setup_with(|sim| sim.world.touch_shifts = [0, 20].into(), |_| {});
+        let (mut c, clock) = guided_setup_with(|sim| sim.world.touch_shifts = [0, 20, 20].into(), |_| {});
         c.handle(Command::ToolChangeContinue { measure: Some(true) });
         run_tool_change_to(&mut c, &clock, Some(ToolChangeStage::Mismatch));
         tick(&mut c, &clock, 400);
@@ -4330,6 +4443,101 @@ mod tests {
         let s = c.snapshot();
         assert!(s.tool_change.is_none());
         assert_ne!(s.mode, Mode::Running);
+    }
+
+    #[test]
+    fn one_outlying_slow_touch_is_left_out_with_a_warning() {
+        // The first slow touch reads Z30, then the setter reads 0.1 mm higher and holds: 30, 30.1, 30.1.
+        let (mut c, clock) = guided_setup_with(|sim| sim.world.touch_shifts = [0, 20].into(), |_| {});
+        c.handle(Command::ToolChangeContinue { measure: Some(true) });
+        run_tool_change_to(&mut c, &clock, None);
+        let s = c.snapshot();
+        assert_eq!(s.mode, Mode::Running, "{:?}", s.log);
+        assert!(s.log.iter().any(|l| l.contains("Setter touches at Z 30.0000, 30.1000, 30.1000")), "{:?}", s.log);
+        assert!(s.log.iter().any(|l| l.contains("Warning: setter touch 1 of 3 (Z30.0000) is an outlier")), "{:?}", s.log);
+        assert!(close(s.machine[2] - s.work[2], 30.1 - 13.31), "{:?} {:?}", s.machine, s.work);
+    }
+
+    #[test]
+    fn two_slow_touches_can_still_be_set() {
+        // an older machine.json, or Jonas's choice: two touches, their average, the plain check
+        let (mut c, clock) = guided_setup_with(|sim| sim.world.touch_shifts = [0, 2].into(), |_| {});
+        // (settings can't change mid-program; this is what a saved 2 would give)
+        c.config.probing.setter.slow_touches = 2;
+        c.handle(Command::ToolChangeContinue { measure: Some(true) });
+        run_tool_change_to(&mut c, &clock, None);
+        let s = c.snapshot();
+        assert!(s.log.iter().any(|l| l.contains("Setter touches at Z 30.0000, 30.0100:")), "{:?}", s.log);
+        assert!((s.machine[2] - s.work[2] - (30.005 - 13.31)).abs() < 1e-6, "{:?} {:?}", s.machine, s.work);
+    }
+
+    #[test]
+    fn a_glitch_on_the_probe_input_is_ridden_through() {
+        // Noise stops the board at Z30.5, 0.5 mm above the setter (sim step 6100), once on the fast
+        // touch and again on the first slow one: each time the input is off again at rest, so the
+        // move carries on down.
+        let (mut c, clock) = guided_setup_with(|sim| sim.world.glitches = vec![(2, 6_100), (2, 6_100)], |_| {});
+        c.handle(Command::ToolChangeContinue { measure: Some(true) });
+        run_tool_change_to(&mut c, &clock, None);
+        let s = c.snapshot();
+        assert_eq!(s.mode, Mode::Running, "{:?}", s.log);
+        let glitches: Vec<_> = s.log.iter().filter(|l| l.contains("Probe: glitch 1 on this move")).collect();
+        assert_eq!(glitches.len(), 2, "{:?}", s.log);
+        assert!(glitches[0].contains("(1 since start-up)") && glitches[1].contains("(2 since start-up)"), "{glitches:?}");
+        assert!(glitches.iter().all(|g| g.contains("the board stopped at Z30.5000") && g.contains("off again at rest")), "{glitches:?}");
+        assert_eq!(s.log.iter().filter(|l| l.contains("after riding through 1 glitch")).count(), 2, "{:?}", s.log);
+        // the touches are where the setter is, not where the glitch was
+        assert!(s.log.iter().any(|l| l.contains("Setter touches at Z 30.0000, 30.0000, 30.0000")), "{:?}", s.log);
+        assert!((s.machine[2] - s.work[2] - (30.0 - 13.31)).abs() < 1e-6, "{:?} {:?}", s.machine, s.work);
+    }
+
+    #[test]
+    fn a_touch_counts_only_once_the_input_has_held() {
+        // with a confirm time far longer than a poll, the touch is taken after it, at the same place
+        let (mut c, clock) = probing_setup();
+        let mut config = c.snapshot().config.clone();
+        config.probing.trip_confirm_ms = 500.0;
+        c.handle(Command::SetConfig(Box::new(config)));
+        c.handle(Command::Mdi("G53 G0 X130 Y130".into()));
+        run_until_idle(&mut c, &clock, 5.0);
+        c.handle(Command::Mdi("G38.2 Z-200 F100".into()));
+        let mut touched_at = None;
+        for _ in 0..40_000 {
+            clock.advance(0.005);
+            c.update();
+            let s = c.snapshot();
+            if touched_at.is_none() && s.probe_active {
+                touched_at = Some(s.time);
+            }
+            if c.mode() == Mode::Idle || c.mode() == Mode::Alarm {
+                break;
+            }
+        }
+        let s = c.snapshot();
+        assert_eq!(s.mode, Mode::Idle, "{:?}", s.log);
+        let waited = s.time - touched_at.unwrap();
+        assert!(waited >= 0.5 - 0.011, "the result waits for the confirm time: {waited}");
+        // (the sim's block top, at X130 Y130)
+        assert!(close(s.machine[2], 100.0), "{:?}", s.machine);
+    }
+
+    #[test]
+    fn too_many_glitches_fail_the_probe() {
+        // three spikes on the way down from Z103 to the block's top at Z100: at Z102, Z101.5 and
+        // Z101; two are allowed
+        let (mut c, clock) = probing_setup_with(|sim| sim.world.glitches = vec![(2, 20_400), (2, 20_300), (2, 20_200)]);
+        let mut config = c.snapshot().config.clone();
+        config.probing.max_glitches = 2;
+        c.handle(Command::SetConfig(Box::new(config)));
+        c.handle(Command::Mdi("G53 G0 X130 Y130".into()));
+        run_until_idle(&mut c, &clock, 5.0);
+        c.handle(Command::Mdi("G38.2 Z-200 F500".into()));
+        run_until_idle(&mut c, &clock, 60.0);
+        let s = c.snapshot();
+        assert_eq!(s.mode, Mode::Alarm, "{:?}", s.log);
+        assert!(s.log.iter().any(|l| l.contains("glitch 3 on this move")), "{:?}", s.log);
+        assert!(s.alarm.as_deref().is_some_and(|a| a.contains("noisy probe input (3 glitches on one move)")), "{:?}", s.alarm);
+        assert!(close(s.machine[2], 101.0), "stopped where the last glitch stopped it: {:?}", s.machine);
     }
 
     #[test]
@@ -6212,19 +6420,20 @@ mod tests {
         let s = c.snapshot();
         assert!(s.log.iter().any(|l| l.contains("Tool touched off")), "{:?}", s.log);
         let hits = touches(&ticks, 3);
-        assert_eq!(hits.len(), 3, "a fast touch, then two slow ones");
-        // flood on for the fast touch, off for both slow ones
+        assert_eq!(hits.len(), 4, "a fast touch, then three slow ones");
+        // flood on for the fast touch, off for the slow ones
         // (the touch ends the move and the coolant goes off in the same tick: on right up to it)
         assert!(ticks[hits[0] - 1].flood, "coolant on down to the fast touch");
-        assert!(!ticks[hits[1]].flood && !ticks[hits[2]].flood, "dry slow touches");
+        assert!(hits[1..].iter().all(|&h| !ticks[h].flood), "dry slow touches");
         // it came on over the setter, at the travel height, for the move down; not on the way there
         let on = (1..ticks.len()).find(|&i| ticks[i].flood && !ticks[i - 1].flood).expect("coolant came on");
         let m = ticks[on].machine;
         assert!(close(m[0], 50.0) && close(m[1], 50.0) && close(m[2], 120.0), "came on at {m:?}");
         assert_eq!(ticks.iter().filter(|k| k.flood).count(), (on..).take_while(|&i| ticks[i].flood).count(), "on once only");
-        // off at the fast touch (within a tick or two), never on again
+        // off at the fast touch (once it has held for the confirm time, plus a tick or two), never on again
+        let confirm = (crate::trip::DEFAULT_CONFIRM_MS / 5.0).ceil() as usize;
         let off = (on..ticks.len()).find(|&i| !ticks[i].flood).unwrap();
-        assert!(off <= hits[0] + 2, "off at the touch: tick {off}, touch {}", hits[0]);
+        assert!(off <= hits[0] + confirm + 2, "off at the touch: tick {off}, touch {}", hits[0]);
         assert!(ticks[off..].iter().all(|k| !k.flood && !k.mist));
         // then the drain: backed off the setter and still for 2 s before the slow touch starts down
         let z = ticks[off..hits[1]].iter().map(|k| k.machine[2]).collect::<Vec<_>>();
@@ -6245,7 +6454,7 @@ mod tests {
     fn the_setter_wash_can_be_switched_off() {
         let (c, _, ticks) = coolant_run("T3 M6\nM30", |c| c.tool_change.setter_coolant = false);
         assert!(c.snapshot().log.iter().any(|l| l.contains("Tool touched off")));
-        assert_eq!(touches(&ticks, 3).len(), 3);
+        assert_eq!(touches(&ticks, 3).len(), 4);
         assert!(ticks.iter().all(|k| !k.flood), "dry all the way");
     }
 
@@ -6259,10 +6468,10 @@ mod tests {
         // the cutters' fast touches are washed, the probe's are all dry
         for tool in [3, 4] {
             let h = touches(&ticks, tool);
-            assert_eq!(h.len(), 3, "T{tool}");
-            assert!(ticks[h[0] - 1].flood && !ticks[h[1]].flood && !ticks[h[2]].flood, "T{tool}");
+            assert_eq!(h.len(), 4, "T{tool}");
+            assert!(ticks[h[0] - 1].flood && h[1..].iter().all(|&i| !ticks[i].flood), "T{tool}");
         }
-        assert_eq!(touches(&ticks, 99).len(), 3, "the probe is measured too");
+        assert_eq!(touches(&ticks, 99).len(), 4, "the probe is measured too");
         assert!(ticks.iter().filter(|k| k.changing_to == Some(99)).all(|k| !k.flood && !k.mist), "never coolant at the probe's change");
         // the coolant on from the cutter is switched off when the probe's change starts
         let start = ticks.iter().position(|k| k.changing_to == Some(99)).unwrap();

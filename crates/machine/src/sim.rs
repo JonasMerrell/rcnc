@@ -79,6 +79,10 @@ pub struct SimWorld {
     /// Steps added to `probe_z` after each move that stops on the probe, in
     /// order: a setter that doesn't read the same twice.
     pub touch_shifts: VecDeque<i64>,
+    /// Noise spikes on the probe input: as an axis move that stops on the probe steps onto
+    /// (axis, physical position), the board sees the input on for that one sample and stops.
+    /// Each is used once (list one twice for two passes). The input reads off again straight after.
+    pub glitches: Vec<(usize, i64)>,
     /// Chips (or a burr): boxes the probe touches like the block, even inside a bore, each knocked
     /// off after it has been touched that many times.
     pub chips: Vec<(([i64; 2], [i64; 2], i64), u32)>,
@@ -365,6 +369,7 @@ impl Simulator {
             bores: Vec::new(),
             blocks: Vec::new(),
             touch_shifts: VecDeque::new(),
+            glitches: Vec::new(),
             chips: Vec::new(),
             lean: 0.0,
             lean_about: 0,
@@ -505,6 +510,12 @@ impl Simulator {
             a.done += 1;
             let probe = self.config.as_ref().and_then(|c| c.probe);
             if let Some((input, want)) = a.m.stop_on.filter(|(i, _)| !(self.ignore_stop_pin && Some(*i) == probe)) {
+                let here = (a.m.axis, self.physical[a.m.axis]);
+                if let Some(i) = self.world.glitches.iter().position(|g| want && Some(input) == probe && *g == here) {
+                    self.world.glitches.remove(i);
+                    self.active = None;
+                    return;
+                }
                 if self.input_active(&input) == want {
                     if Some(input) == self.config.as_ref().and_then(|c| c.probe) {
                         self.world.probe_z += self.world.touch_shifts.pop_front().unwrap_or(0);

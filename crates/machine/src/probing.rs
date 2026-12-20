@@ -37,6 +37,14 @@ pub struct ProbeSettings {
     pub auto_zero: bool,
     /// Feed for positioning moves.
     pub travel_feed: f64,
+    /// How long, in ms, the probe input must read on continuously with the axis at rest before a
+    /// touch counts (0: the first reading counts). The board stops on the first sample it sees, so
+    /// a noise spike stops it early; with the input off again at rest, rcnc logs the glitch and the
+    /// move carries on. The wait is spent standing still: it adds nothing to the reading. rcnc reads
+    /// the inputs about every 25 ms, so anything under that means one reading. See `trip`.
+    pub trip_confirm_ms: f64,
+    /// Glitches one probe move may ride through before it fails as a noisy probe input.
+    pub max_glitches: u32,
     pub setter: ToolSetter,
     /// Tool number of the touch probe that the probing cycles load. The spindle won't start with it loaded.
     pub probe_tool: u32,
@@ -225,8 +233,11 @@ pub struct ToolSetter {
     pub reference: String,
     /// Height to retract above the touch.
     pub retract: f64,
-    /// Every tool is measured twice; the two readings may differ by at most this.
+    /// The slow touches may differ by at most this (but see `slow_touches`: one outlier among three
+    /// or more is dropped, with a warning).
     pub repeat_tolerance: f64,
+    /// Slow touches per measurement (at least 2). The reading is their median.
+    pub slow_touches: u32,
 }
 
 /// A surface Z zero can be set on with the tool setter, and the setter top's
@@ -262,6 +273,8 @@ impl Default for ProbeSettings {
             plate_thickness: 0.0,
             auto_zero: true,
             travel_feed: 3000.0,
+            trip_confirm_ms: crate::trip::DEFAULT_CONFIRM_MS,
+            max_glitches: crate::trip::DEFAULT_MAX_GLITCHES,
             setter: ToolSetter::default(),
             probe_tool: 99,
             probe_tools: vec![99],
@@ -294,6 +307,7 @@ impl Default for ToolSetter {
             reference: "Table".into(),
             retract: 10.0,
             repeat_tolerance: 0.02,
+            slow_touches: DEFAULT_SLOW_TOUCHES,
         }
     }
 }
@@ -381,8 +395,11 @@ pub(crate) fn touch(s: &ProbeSettings, axis: usize, positive: bool, distance: f6
     ]
 }
 
-/// Go to the tool setter and measure the tool twice: a fast search, then
-/// two slow touches with a back-off between them. Records two touches.
+/// Slow touches on the setter per measurement unless set otherwise.
+pub const DEFAULT_SLOW_TOUCHES: u32 = 3;
+
+/// Go to the tool setter and measure the tool: a fast search, then
+/// `slow_touches` slow touches with a back-off after each. Records those.
 pub(crate) fn setter_steps(s: &ProbeSettings) -> Vec<Step> {
     let mut steps = setter_approach(s);
     steps.push(setter_fast(s));
@@ -407,31 +424,105 @@ pub(crate) fn setter_back_off(s: &ProbeSettings) -> Step {
     Step::MoveBy { axis: 2, by: s.latch, feed: s.fast_feed, guarded: false }
 }
 
-/// After the fast search and its back-off: the two slow touches with a back-off after each (both recorded).
-pub(crate) fn setter_slow(s: &ProbeSettings) -> Vec<Step> {
-    vec![
-        Step::Probe { axis: 2, by: -2.0 * s.latch, feed: s.slow_feed, record: true },
-        Step::MoveBy { axis: 2, by: s.latch, feed: s.fast_feed, guarded: false },
-        Step::Probe { axis: 2, by: -2.0 * s.latch, feed: s.slow_feed, record: true },
-        Step::MoveBy { axis: 2, by: s.latch, feed: s.fast_feed, guarded: false },
-    ]
+impl ToolSetter {
+    /// Slow touches per measurement, at least 2 (an older file's 0 or 1 still means 2).
+    pub fn touches(&self) -> usize {
+        self.slow_touches.clamp(2, 9) as usize
+    }
 }
 
-/// The tool's touch on the setter from the last two readings, or why they can't be trusted.
-pub(crate) fn setter_reading(s: &ProbeSettings, hits: &[f64]) -> Result<f64, String> {
-    let [a, b] = hits[hits.len().saturating_sub(2)..] else {
-        return Err("the tool setter wasn't touched twice".into());
-    };
-    let limit = s.setter.repeat_tolerance;
-    if (a - b).abs() > limit + 1e-9 {
-        return Err(format!(
-            "Tool length readings differ by {} mm (limit {} mm). Check that the setter is clean, \
-             the tool is tight in the collet and nothing is loose.",
-            fmt((a - b).abs()),
-            fmt(limit)
-        ));
+/// After the fast search and its back-off: the slow touches, each backed off after (all recorded).
+pub(crate) fn setter_slow(s: &ProbeSettings) -> Vec<Step> {
+    let mut steps = Vec::new();
+    for _ in 0..s.setter.touches() {
+        steps.push(Step::Probe { axis: 2, by: -2.0 * s.latch, feed: s.slow_feed, record: true });
+        steps.push(Step::MoveBy { axis: 2, by: s.latch, feed: s.fast_feed, guarded: false });
     }
-    Ok((a + b) / 2.0)
+    steps
+}
+
+/// What a set of slow touches came to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlowReading {
+    /// The reading to use: the median of the touches kept.
+    pub value: f64,
+    /// The touch left out as an outlier, by index, if one was.
+    pub dropped: Option<usize>,
+    /// Largest minus smallest of all the touches.
+    pub spread: f64,
+}
+
+fn median(v: &[f64]) -> f64 {
+    let mut v = v.to_vec();
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 }
+}
+
+fn spread(v: &[f64]) -> f64 {
+    let (lo, hi) = v.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+    hi - lo
+}
+
+/// The slow touches' reading. All within `tolerance` of each other: their
+/// median. Otherwise, with three or more touches, if exactly one touch is an
+/// outlier (more than `tolerance` from every other touch, and the others all
+/// within `tolerance` of each other), the median of the others, noting the
+/// outlier: one false early trip from noise shouldn't stop a tool change. Anything else is an error: the touches can't be trusted. With two
+/// touches this is the plain check: within the tolerance, their average.
+pub fn slow_reading(hits: &[f64], tolerance: f64) -> Result<SlowReading, String> {
+    if hits.len() < 2 {
+        return Err("too few slow touches".into());
+    }
+    let limit = tolerance + 1e-9;
+    let all = spread(hits);
+    if all <= limit {
+        return Ok(SlowReading { value: median(hits), dropped: None, spread: all });
+    }
+    if hits.len() >= 3 {
+        // the one touch furthest from the median is the only candidate
+        let m = median(hits);
+        let (worst, _) = hits.iter().enumerate().fold((0, -1.0), |(bi, bd), (i, &x)| if (x - m).abs() > bd { (i, (x - m).abs()) } else { (bi, bd) });
+        let rest: Vec<f64> = hits.iter().enumerate().filter(|&(i, _)| i != worst).map(|(_, &x)| x).collect();
+        // an outlier agrees with none of the others, and they all agree with each other
+        let alone = rest.iter().all(|x| (x - hits[worst]).abs() > limit);
+        if alone && spread(&rest) <= limit {
+            return Ok(SlowReading { value: median(&rest), dropped: Some(worst), spread: all });
+        }
+    }
+    Err(format!("Tool length readings differ by {} mm (limit {} mm)", fmt(all), fmt(tolerance)))
+}
+
+/// The tool's touch on the setter from the last `slow_touches` readings, or why they can't be
+/// trusted. Logs every reading, and a warning when one was dropped as an outlier.
+pub(crate) fn setter_reading(c: &mut Controller, s: &ProbeSettings, hits: &[f64]) -> Result<f64, String> {
+    let n = s.setter.touches();
+    if hits.len() < n {
+        return Err(format!("the tool setter wasn't touched {n} times"));
+    }
+    let hits = &hits[hits.len() - n..];
+    let list = hits.iter().map(|h| format!("{h:.4}")).collect::<Vec<_>>().join(", ");
+    match slow_reading(hits, s.setter.repeat_tolerance) {
+        Ok(r) => {
+            c.info(format!("Setter touches at Z {list}: spread {:.4} mm, using Z{:.4}", r.spread, r.value));
+            if let Some(i) = r.dropped {
+                c.info(format!(
+                    "Warning: setter touch {} of {n} (Z{:.4}) is an outlier, {:.4} mm off the others; left out. \
+                     Electrical noise on the probe input or a chip on the setter?",
+                    i + 1,
+                    hits[i],
+                    (hits[i] - r.value).abs()
+                ));
+            }
+            Ok(r.value)
+        }
+        Err(e) => {
+            c.info(format!("Setter touches at Z {list}: they disagree"));
+            Err(format!(
+                "{e}. Check that the setter is clean, the tool is tight in the collet and nothing is loose."
+            ))
+        }
+    }
 }
 
 /// Set work Z from a touch on the setter at machine Z `hit`, then retract.
@@ -490,7 +581,7 @@ pub(crate) fn build(job: ProbeJob, s: &ProbeSettings, start: [f64; 6]) -> Routin
         ProbeJob::ToolTouchOff => {
             steps.extend(setter_steps(s));
             let s2 = s.clone();
-            steps.push(then(move |c, hits| Ok(touch_off(c, &s2, setter_reading(&s2, hits)?))));
+            steps.push(then(move |c, hits| { let hit = setter_reading(c, &s2, hits)?; Ok(touch_off(c, &s2, hit)) }));
         }
         ProbeJob::SetZ(i) => {
             if let Some(r) = s.setter.references.get(i) {
@@ -499,7 +590,7 @@ pub(crate) fn build(job: ProbeJob, s: &ProbeSettings, start: [f64; 6]) -> Routin
             steps.extend(setter_steps(s));
             let s2 = s.clone();
             steps.push(then(move |c, hits| {
-                let hit = setter_reading(&s2, hits)?;
+                let hit = setter_reading(c, &s2, hits)?;
                 let r = s2.setter.references.get(i).ok_or("that Z reference no longer exists")?;
                 // Tool changes from now on keep Z zero on this surface.
                 let s = c.use_z_reference(&r.name);
@@ -519,7 +610,7 @@ pub(crate) fn build(job: ProbeJob, s: &ProbeSettings, start: [f64; 6]) -> Routin
             }));
             let s2 = s.clone();
             steps.push(then(move |c, hits| {
-                let hit = setter_reading(&s2, hits)?;
+                let hit = setter_reading(c, &s2, hits)?;
                 // (the slow touches end backed off the setter, so a refusal leaves it clear too)
                 c.calibrate_empty_touch(hit)?;
                 Ok(vec![Step::MoveTo { axis: 2, to: s2.setter.travel_z.max(hit), feed: s2.travel_feed, guarded: false }])
@@ -645,4 +736,83 @@ pub(crate) fn build(job: ProbeJob, s: &ProbeSettings, start: [f64; 6]) -> Routin
         }
     }
     Routine { name, steps: steps.into(), hits: Vec::new() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok(hits: &[f64]) -> SlowReading {
+        slow_reading(hits, 0.02).unwrap_or_else(|e| panic!("{hits:?}: {e}"))
+    }
+
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn three_touches_that_agree_give_their_median() {
+        let r = ok(&[30.010, 30.000, 30.020]);
+        assert!(near(r.value, 30.010) && r.dropped.is_none() && near(r.spread, 0.020), "{r:?}");
+        // the median, not the mean: 30.000, 30.001, 30.019 -> 30.001
+        assert!(near(ok(&[30.019, 30.000, 30.001]).value, 30.001));
+    }
+
+    #[test]
+    fn one_outlier_is_dropped_and_the_rest_used() {
+        // high or low, first, middle or last: the two that agree are used, their average
+        for (hits, out) in [([30.095, 30.000, 30.001], 0), ([30.000, 29.950, 30.001], 1), ([30.000, 30.001, 30.060], 2)] {
+            let r = ok(&hits);
+            assert_eq!(r.dropped, Some(out), "{hits:?}");
+            assert!(near(r.value, 30.0005), "{hits:?}: {r:?}");
+        }
+        // five touches, one off: the median of the other four
+        let r = ok(&[30.000, 30.010, 30.200, 30.004, 30.006]);
+        assert_eq!(r.dropped, Some(2));
+        assert!(near(r.value, 30.005), "{r:?}");
+    }
+
+    #[test]
+    fn touches_that_scatter_fail() {
+        // no two agree
+        let e = slow_reading(&[30.000, 30.050, 30.100], 0.02).unwrap_err();
+        assert!(e.contains("differ by 0.100 mm (limit 0.020 mm)"), "{e}");
+        // two outliers out of five
+        assert!(slow_reading(&[30.0, 30.0, 30.0, 30.1, 29.9], 0.02).is_err());
+        // two agree, but the third sits between them and the outside of the limit both ways
+        assert!(slow_reading(&[30.000, 30.015, 30.030], 0.02).is_err());
+    }
+
+    #[test]
+    fn two_touches_are_the_plain_check() {
+        let r = ok(&[30.000, 30.010]);
+        assert!(near(r.value, 30.005) && r.dropped.is_none());
+        let e = slow_reading(&[30.000, 30.095], 0.02).unwrap_err();
+        assert!(e.contains("differ by 0.095 mm"), "{e}");
+        assert!(slow_reading(&[30.0], 0.02).is_err());
+    }
+
+    #[test]
+    fn the_touch_count_is_at_least_two() {
+        let mut t = ToolSetter::default();
+        assert_eq!(t.touches(), 3);
+        t.slow_touches = 0;
+        assert_eq!(t.touches(), 2);
+        t.slow_touches = 1;
+        assert_eq!(t.touches(), 2);
+        let s = ProbeSettings { setter: ToolSetter { slow_touches: 4, ..Default::default() }, ..Default::default() };
+        assert_eq!(setter_slow(&s).iter().filter(|st| matches!(st, Step::Probe { record: true, .. })).count(), 4);
+    }
+
+    #[test]
+    fn settings_saved_before_the_filter_load_with_its_defaults() {
+        // a machine.json probing block from before these settings existed
+        let old = r#"{"fast_feed": 400.0, "slow_feed": 10.0, "latch": 1.0, "setter": {"x": -5.0, "repeat_tolerance": 0.02}}"#;
+        let s: ProbeSettings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.fast_feed, 400.0);
+        assert_eq!(s.trip_confirm_ms, crate::trip::DEFAULT_CONFIRM_MS);
+        assert_eq!(s.max_glitches, crate::trip::DEFAULT_MAX_GLITCHES);
+        assert_eq!(s.setter.slow_touches, DEFAULT_SLOW_TOUCHES);
+        assert_eq!(s.setter.x, -5.0);
+    }
 }

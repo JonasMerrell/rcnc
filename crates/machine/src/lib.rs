@@ -11,6 +11,7 @@ pub mod probing;
 pub mod runfrom;
 pub mod sim;
 pub mod store;
+pub mod trip;
 
 pub use atc::{AtcSettings, AtcState, Pocket, PocketKind};
 pub use backend::{Backend, BoardInfo, Outputs, Status};
