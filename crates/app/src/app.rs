@@ -24,6 +24,7 @@ mod shims;
 mod toolchange;
 mod vfd;
 mod wear;
+mod zhome;
 use pages::{SettingsDraft, Tab};
 
 mod palette {
@@ -106,6 +107,8 @@ pub struct App {
     log_open: bool,
     /// The Inputs window is open.
     inputs_open: bool,
+    /// The Home dialog for a Z that homes on the tool setter.
+    z_home: Option<zhome::ZHomeDialog>,
     input_changes: inputs::InputChanges,
     /// Stock size for Find stock started from the Probe page.
     fs_size: [f64; 3],
@@ -199,6 +202,7 @@ impl App {
             accept_confirm: false,
             log_open: false,
             inputs_open: false,
+            z_home: None,
             input_changes: Default::default(),
             fs_size: [39.0, 20.0, 77.0],
             fs_vise: None,
@@ -600,6 +604,7 @@ impl eframe::App for App {
         self.probe_retry_window(ctx);
         self.log_window(ctx);
         self.inputs_window(ctx);
+        self.z_home_window(ctx);
         self.calibrate_window(ctx);
         self.probe_cal_window(ctx);
         self.find_vise_window(ctx);
@@ -940,7 +945,7 @@ impl App {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
                             if ui.add_enabled(ready, Button::new("Home")).clicked() {
-                                self.machine.send(Command::Home(Some(axis)));
+                                self.home_pressed(Some(axis));
                             }
                             if ui.add_enabled(ready, Button::new("Zero")).clicked() {
                                 self.machine.send(Command::ZeroAxis(axis));
@@ -958,7 +963,7 @@ impl App {
                 )
                 .clicked()
             {
-                self.machine.send(Command::Home(None));
+                self.home_pressed(None);
             }
             if ui
                 .add_enabled(
@@ -1091,6 +1096,7 @@ impl App {
                 ui.end_row();
             });
         ui.add_space(6.0);
+        zhome::jog_warning(ui, &self.snap);
         ui.label(
             RichText::new("Keyboard: arrows jog X/Y, Page Up/Down jog Z")
                 .size(12.0)

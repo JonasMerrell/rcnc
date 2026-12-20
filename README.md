@@ -40,6 +40,10 @@ The Program page lists the loaded program's **operations**: each one's name, too
 - In that window you tick the op, the tool, the work offset and the first move before **Start**. It also lists what isn't run again: Find stock and Find bores before the op are skipped, and the offsets they set are used as they are now, with the work rotation Find bores saved with them.
 - The buttons are off while running or paused, disconnected, in E-stop, during a tool change, and until the machine is homed.
 
+## Z homes on the tool setter
+
+With a dead Z home sensor, set Z's `home_method` to `tool_setter`. **Ref All Home** then opens a dialog: with the spindle jogged up and bare (no tool, collet or nut), Y and X home on their sensors and the bare spindle nose is touched off on the tool setter, a little off its centre so the cap meets the nose's face; Z is set so that touch reads the captured `setter_home.nose_z`. Setup, the one-time capture and what a homing error would shift: `docs/z-home-on-setter.md`.
+
 ## Setup sheets
 
 The centre area switches between the toolpath and the program's **setup sheet**, an HTML page from the CAM (stock, work zero, fixtures, tools). A sheet comes with a program sent over the CAM link, or is found next to an opened file: `part.html`, `part.htm` or `part setup sheet.html` for `part.nc`. **Open sheet…** picks one by hand. The sheet reloads when its file changes.

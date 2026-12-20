@@ -56,6 +56,36 @@ pub struct AxisConfig {
     pub home_speed: f64,
     /// Machine position set after homing, in mm.
     pub home_position: f64,
+    /// How the axis finds its home: its own sensor (`home_input`), or, for Z only, a reference tool
+    /// touched off on the tool setter (see [`crate::setterhome`]). Missing from older files: the sensor.
+    #[serde(default)]
+    pub home_method: HomeMethod,
+}
+
+/// The bare nose's setter touch must be at least this far above the bottom of Z's travel (mm), so the
+/// search down and the setter's own overtravel stop short of Z's end stop.
+pub const SETTER_HOME_MARGIN: f64 = 3.0;
+
+/// How an axis is homed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HomeMethod {
+    /// Seek its home sensor (`home_input`).
+    #[default]
+    Sensor,
+    /// Z only: touch a reference tool off on the tool setter and set Z so the touch lands where that
+    /// tool's touch was recorded. The home sensor is ignored, so a dead or stuck one blocks nothing.
+    ToolSetter,
+}
+
+impl AxisConfig {
+    /// The home sensor homing seeks, if this axis homes on one (none when it homes on the tool setter).
+    pub fn home_switch(&self) -> Option<Input> {
+        match self.home_method {
+            HomeMethod::Sensor => self.home_input,
+            HomeMethod::ToolSetter => None,
+        }
+    }
 }
 
 impl AxisConfig {
@@ -71,6 +101,7 @@ impl AxisConfig {
             home_positive: false,
             home_speed: 0.2,
             home_position: 0.0,
+            home_method: HomeMethod::Sensor,
         }
     }
 }
@@ -116,6 +147,8 @@ pub struct MachineConfig {
     pub renderer: Renderer,
     /// Automatic tool change with a nut-spinner rack.
     pub atc: crate::atc::AtcSettings,
+    /// Homing Z on the tool setter (when Z's `home_method` is `tool_setter`).
+    pub setter_home: crate::setterhome::SetterHomeSettings,
 }
 
 /// What draws rcnc's window. The mill PC's Intel OpenGL driver crashed rcnc mid-cut (2026-12-03), so on
@@ -333,7 +366,10 @@ impl MachineConfig {
             .iter()
             .enumerate()
             .filter(|(_, a)| a.enabled)
-            .filter_map(|(i, a)| a.home_input.map(|h| (format!("{} home", gcode::AXIS_LETTERS[i]), h)))
+            .filter_map(|(i, a)| {
+                let unused = if a.home_switch().is_none() { " (not used: homes on the tool setter)" } else { "" };
+                a.home_input.map(|h| (format!("{} home{unused}", gcode::AXIS_LETTERS[i]), h))
+            })
             .collect();
         named.extend(self.probe.map(|p| ("Probe / tool setter".to_string(), p)));
         named.extend(self.estop.map(|e| ("E-stop".to_string(), e)));
@@ -367,6 +403,7 @@ impl MachineConfig {
             home_positive,
             home_speed: 0.2,
             home_position,
+            home_method: HomeMethod::Sensor,
         };
         let rotary_unused = || AxisConfig {
             steps_per_unit: 640.0,
@@ -414,6 +451,7 @@ impl MachineConfig {
             monitor: Default::default(),
             renderer: Renderer::Auto,
             atc: Default::default(),
+            setter_home: Default::default(),
         }
     }
 
@@ -528,13 +566,15 @@ impl MachineConfig {
             if !(a.soft_min < a.soft_max) {
                 return Err(format!("{l} soft min must be below its max"));
             }
-            if self.soft_limits && a.home_input.is_some() && !(a.soft_min - 1e-6..=a.soft_max + 1e-6).contains(&a.home_position) {
+            let homes = a.home_input.is_some() || (i == 2 && a.home_method == HomeMethod::ToolSetter);
+            if self.soft_limits && homes && !(a.soft_min - 1e-6..=a.soft_max + 1e-6).contains(&a.home_position) {
                 return Err(format!(
                     "{l} home position {} is outside its soft limits {}..{}",
                     a.home_position, a.soft_min, a.soft_max
                 ));
             }
         }
+        self.validate_setter_home()?;
         positive("arc tolerance", self.arc_tolerance)?;
         positive("home pull-off", self.home_pulloff)?;
         if !(self.home_latch_speed > 0.0 && self.home_latch_speed <= 1.0) {
@@ -591,6 +631,43 @@ impl MachineConfig {
         Ok(())
     }
 
+    /// Z homes on the tool setter (its `home_method`), not on its sensor.
+    pub fn z_homes_on_setter(&self) -> bool {
+        self.axes[2].enabled && self.axes[2].home_method == HomeMethod::ToolSetter
+    }
+
+    fn validate_setter_home(&self) -> Result<(), String> {
+        if let Some(i) = (0..6).find(|&i| i != 2 && self.axes[i].home_method == HomeMethod::ToolSetter) {
+            return Err(format!("only Z can home on the tool setter, not {}", gcode::AXIS_LETTERS[i]));
+        }
+        if !self.z_homes_on_setter() {
+            return Ok(());
+        }
+        if self.probe.is_none() {
+            return Err("Z homes on the tool setter, and no probe / tool setter input is configured".into());
+        }
+        // the setter is reached in machine X and Y: they must home on their own sensors
+        if let Some(i) = (0..2).find(|&i| self.axes[i].enabled && self.axes[i].home_switch().is_none()) {
+            return Err(format!("Z homes on the tool setter, so {} needs its own home sensor", gcode::AXIS_LETTERS[i]));
+        }
+        let h = &self.setter_home;
+        if let Some(z) = h.nose_z {
+            // the search ends at the bottom of Z's travel; the touch must be well above it
+            let bottom = self.axes[2].soft_min + SETTER_HOME_MARGIN;
+            if !(z.is_finite() && z >= bottom) {
+                return Err(format!("the bare nose's setter touch, Z{z:.3}, is less than {SETTER_HOME_MARGIN} mm above the bottom of Z's travel (Z{:.1})", self.axes[2].soft_min));
+            }
+        }
+        crate::setterhome::offset_clear_of_rack(self)?;
+        if !(h.search_feed.is_finite() && h.search_feed > 0.0) {
+            return Err("the setter homing search feed must be more than 0".into());
+        }
+        if !(h.unhomed_jog > 0.0 && h.unhomed_jog <= 1.0) {
+            return Err("the unhomed Z jog speed must be between 0 and 100% of the jog speed".into());
+        }
+        Ok(())
+    }
+
     /// First soft-limit violation for a machine position, if limits are on.
     pub fn soft_limit_violation(&self, pos: &Axes) -> Option<usize> {
         if !self.soft_limits {
@@ -606,6 +683,34 @@ impl MachineConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A machine.json from before setter homing loads with every axis homing on its sensor; one that says
+    /// `tool_setter` for Z ignores its sensor, and validates only with a probe input and X/Y sensors.
+    #[test]
+    fn z_home_method_setting() {
+        let mut j = serde_json::to_value(MachineConfig::dmc2()).unwrap();
+        for a in j["axes"].as_array_mut().unwrap() {
+            a.as_object_mut().unwrap().remove("home_method");
+        }
+        j.as_object_mut().unwrap().remove("setter_home");
+        let c: MachineConfig = serde_json::from_value(j.clone()).unwrap();
+        assert_eq!(c, MachineConfig::dmc2());
+        assert_eq!(c.axes[2].home_switch(), Some(Input::new(15, true)));
+        j["axes"][2]["home_method"] = "tool_setter".into();
+        let mut c: MachineConfig = serde_json::from_value(j).unwrap();
+        assert!(c.z_homes_on_setter());
+        assert_eq!(c.axes[2].home_switch(), None);
+        assert!(c.input_rows(0).iter().any(|r| r.name.starts_with("Z home (not used")));
+        assert_eq!(c.validate(), Ok(()));
+        c.setter_home.nose_z = Some(-128.0);
+        assert!(c.validate().unwrap_err().contains("bottom of Z's travel"));
+        c.setter_home.nose_z = Some(-118.0);
+        c.probe = None;
+        assert!(c.validate().is_err());
+        c.probe = Some(Input::new(11, true));
+        c.axes[0].home_method = HomeMethod::ToolSetter;
+        assert!(c.validate().unwrap_err().contains("only Z"));
+    }
 
     /// The renderer is read leniently: a missing or unknown one is `auto`, and never costs the other settings.
     #[test]

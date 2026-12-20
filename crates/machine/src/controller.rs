@@ -27,6 +27,7 @@ mod toolchange;
 mod vise;
 mod wash;
 mod wear;
+mod zhome;
 pub use calibrate::{CalibrateStage, CalibrateView};
 pub use hometest::{stats as home_test_stats, HomeTestView};
 pub use probecal::{ProbeCalShape, ProbeCalStage, ProbeCalTarget, ProbeCalView};
@@ -169,6 +170,12 @@ pub enum Command {
     AtcSetPocket { tool: u32, full: bool },
     /// The spindle speed the transducer hears now (None: not heard), for the tool rack's checks.
     SpindleHeard(Option<f64>),
+    /// Z homes on the tool setter: the operator has jogged the spindle up clear and says what is in it
+    /// (normally nothing). Homes Y and X, then Z on the setter (see [`crate::setterhome`]).
+    HomeZOnSetter(crate::setterhome::SetterTouch),
+    /// With Z homed and the spindle bare (the operator says): touch the bare nose off on the setter and
+    /// keep where it touched as `setter_home.nose_z`.
+    CaptureNoseZ,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,6 +390,8 @@ pub struct Controller {
     /// The routine waits until this time.
     routine_until: Option<f64>,
     tool_change: Option<toolchange::ToolChange>,
+    /// Homing Z on the tool setter: a home waiting for Y and X.
+    z_home: zhome::ZHome,
     find_stock: Option<FindStockView>,
     calibrate: Option<CalibrateView>,
     probe_cal: Option<ProbeCalView>,
@@ -497,6 +506,7 @@ impl Controller {
             routine_waiting: false,
             routine_until: None,
             tool_change: None,
+            z_home: Default::default(),
             find_stock: None,
             calibrate: None,
             probe_cal: None,
@@ -700,6 +710,7 @@ impl Controller {
         self.routine_until = None;
         self.routine_resume = None;
         self.tool_change = None;
+        self.z_home.pending = None;
         self.find_stock = None;
         self.calibrate = None;
         self.probe_cal = None;
@@ -931,6 +942,8 @@ impl Controller {
             Command::AtcSetPocket { tool, full } => self.atc_set_pocket(tool, full),
             Command::SpindleHeard(rpm) => self.heard_rpm = rpm.map(|r| (r, self.clock.now())),
             Command::FindStockOverStock => self.find_stock_over_stock(),
+            Command::HomeZOnSetter(with) => self.start_setter_home(with),
+            Command::CaptureNoseZ => self.start_nose_capture(),
             Command::SetAirCut(lift) => {
                 if !self.is_ready() {
                     return self.info("Air cut can only be switched while the machine is idle");
@@ -1596,6 +1609,8 @@ impl Controller {
         if !(self.is_ready() || locating) || !self.config.axes.get(axis).is_some_and(|a| a.enabled) {
             return;
         }
+        // slow for Z while it homes on the tool setter and isn't homed
+        let share = self.unhomed_jog_share(axis, positive);
         let a = &self.config.axes[axis];
         let spu = a.steps_per_unit;
         // Even unhomed, a continuous jog never runs further than the axis is long.
@@ -1624,7 +1639,7 @@ impl Controller {
             axis,
             positive,
             steps,
-            velocity: a.max_velocity * self.config.jog_speed * spu,
+            velocity: a.max_velocity * self.config.jog_speed * share * spu,
             acceleration: a.acceleration * spu,
             // The probe stops a jog that runs it into the stock (unless it is
             // touching already: then the jog is what takes it off again).
@@ -1657,7 +1672,10 @@ impl Controller {
             None => self.config.home_order.iter().copied().collect(),
         };
         self.home
-            .retain(|&a| self.config.axes.get(a).is_some_and(|a| a.enabled && a.home_input.is_some()));
+            .retain(|&a| self.config.axes.get(a).is_some_and(|a| a.enabled && a.home_switch().is_some()));
+        if self.config.z_homes_on_setter() && matches!(axis, None | Some(2)) && self.z_home.pending.is_none() {
+            self.info("Z homes on the tool setter, not on a sensor: use the Home button's Home Z on the setter, with the spindle up clear and bare");
+        }
         if self.home.is_empty() {
             return;
         }
@@ -1672,7 +1690,7 @@ impl Controller {
         };
         let a = &self.config.axes[axis];
         let spu = a.steps_per_unit;
-        let Some(input) = a.home_input else {
+        let Some(input) = a.home_switch() else {
             return self.raise(format!("{} has no home switch configured", AXIS_LETTERS[axis]));
         };
         let seek = a.max_velocity * a.home_speed * self.axis_override() * spu;
@@ -1744,7 +1762,7 @@ impl Controller {
             return self.sync_position();
         };
         let a = self.config.axes[axis].clone();
-        let Some(input) = a.home_input else {
+        let Some(input) = a.home_switch() else {
             return self.raise(format!("{} has no home switch configured", AXIS_LETTERS[axis]));
         };
         match self.home_phase {
@@ -1814,6 +1832,10 @@ impl Controller {
                 if self.home.is_empty() {
                     self.mode = Mode::Idle;
                     self.sync_position();
+                    // Y and X are homed: Z on the tool setter next, if that is what they were homed for
+                    if let Some(with) = self.z_home.pending.take() {
+                        self.setter_touch(with, false);
+                    }
                     return;
                 }
             }
