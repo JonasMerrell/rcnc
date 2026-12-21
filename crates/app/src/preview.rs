@@ -30,6 +30,8 @@ pub struct Toolpath {
     pub hand_changes: Vec<(usize, u32, String)>,
     /// The tool the rack puts away at the program's M2/M30 (line, tool).
     pub put_away: Option<(usize, u32)>,
+    /// The tools the program's tool changes ask for, in first-use order (no T0).
+    pub tools: Vec<u32>,
 }
 
 /// The rack's moves of a change (`drop` put away, `pick` fetched) from `pos` (machine), drawn in work
@@ -128,6 +130,11 @@ impl Toolpath {
                         rack_moves(r, Some(t), None, pos, &work, step.line, &mut rack_segs);
                         path.put_away = Some((step.line, t));
                         machine::atc::Decision::Auto { drop: Some(t), pick: None }.follow(&mut r.state, &mut r.loaded, 0);
+                    }
+                }
+                if let Op::ToolChange { tool } = op {
+                    if *tool != 0 && !path.tools.contains(tool) {
+                        path.tools.push(*tool);
                     }
                 }
                 if let (Op::ToolChange { tool }, Some(r)) = (op, rack.as_mut()) {
@@ -603,7 +610,7 @@ mod tests {
     fn rack_setup() -> Setup {
         use machine::runfrom::RackSetup;
         use machine::{AtcSettings, AtcState, Pocket, PocketKind};
-        let pocket = |tool, x: f64| Pocket { tool, x, y: 500.0, seat_z: -80.0, kind: PocketKind::Tool };
+        let pocket = |tool, x: f64| Pocket { tool, x, y: 500.0, seat_z: -80.0, kind: PocketKind::Tool, guessed: false };
         Setup {
             rack: Some(RackSetup {
                 settings: AtcSettings { enabled: true, pockets: vec![pocket(1, 100.0), pocket(2, 140.0)], approach_dy: -45.0, ..Default::default() },
@@ -648,6 +655,13 @@ mod tests {
         assert_eq!(Toolpath::build(text, &setup).put_away, None);
         setup.rack.as_mut().unwrap().settings.put_away_at_end = true;
         assert_eq!(Toolpath::build("T2 M6\nG53 G1 X20 F500", &setup).put_away, None);
+    }
+
+    #[test]
+    fn the_preview_lists_the_programs_tools_in_first_use_order() {
+        let text = "T2 M6\nG0 X1\nT7 M6\nT2 M6\nM6 T0\nM30";
+        assert_eq!(Toolpath::build(text, &rack_setup()).tools, [2, 7]);
+        assert_eq!(Toolpath::build(text, &Setup::default()).tools, [2, 7]);
     }
 
     #[test]

@@ -336,7 +336,7 @@ fn probe_checks(ui: &mut egui::Ui, k: &machine::ProbeChecksView, machine: &machi
         });
 }
 
-fn trim(v: f64) -> String {
+pub(super) fn trim(v: f64) -> String {
     let s = format!("{v:.3}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
@@ -409,9 +409,41 @@ fn step_row(ui: &mut egui::Ui, text: &str, when: std::cmp::Ordering, on: bool, h
     });
 }
 
-const STEEL: Color32 = Color32::from_rgb(0xb4, 0xba, 0xc4);
-const STEEL_DARK: Color32 = Color32::from_rgb(0x7c, 0x83, 0x8f);
-const NUT: Color32 = Color32::from_rgb(0x5a, 0x60, 0x6b);
+/// A tool's sizes for a drawing, mm: the table's where known, typical ones for its kind where not.
+pub(super) struct Proportions {
+    pub kind: ToolKind,
+    /// Cutting diameter.
+    pub d: f64,
+    pub shank: f64,
+    /// Cutting length.
+    pub flutes: f64,
+    /// From the nut's face to the tip.
+    pub stickout: f64,
+}
+
+impl Proportions {
+    pub(super) fn of(tool: &Tool) -> Self {
+        let kind = tool.shape();
+        let d = if tool.diameter > 0.0 { tool.diameter } else { 6.0 };
+        let shank = if kind == ToolKind::Probe { 6.0 } else if d < 3.0 { 3.175 } else { d };
+        let flutes = if tool.flute_length > 0.0 {
+            tool.flute_length
+        } else {
+            match kind {
+                ToolKind::Drill => 6.0 * d,
+                ToolKind::Chamfer => d / 2.0,
+                ToolKind::Probe => 20.0,
+                _ => 3.0 * d,
+            }
+        };
+        let stickout = if tool.stickout > flutes { tool.stickout } else { flutes + (1.5 * shank).max(8.0) };
+        Proportions { kind, d, shank, flutes, stickout }
+    }
+}
+
+pub(super) const STEEL: Color32 = Color32::from_rgb(0xb4, 0xba, 0xc4);
+pub(super) const STEEL_DARK: Color32 = Color32::from_rgb(0x7c, 0x83, 0x8f);
+pub(super) const NUT: Color32 = Color32::from_rgb(0x5a, 0x60, 0x6b);
 
 /// Draw the tool to scale, tip down, hanging from a collet nut, with its
 /// diameter marked. Unknown sizes get typical proportions.
@@ -420,20 +452,7 @@ fn draw_tool(p: &egui::Painter, rect: Rect, tool: Option<&Tool>) {
         p.text(rect.center(), Align2::CENTER_CENTER, "?", FontId::proportional(160.0), MUTED);
         return;
     };
-    let kind = tool.shape();
-    let d = if tool.diameter > 0.0 { tool.diameter } else { 6.0 };
-    let shank = if kind == ToolKind::Probe { 6.0 } else if d < 3.0 { 3.175 } else { d };
-    let flutes = if tool.flute_length > 0.0 {
-        tool.flute_length
-    } else {
-        match kind {
-            ToolKind::Drill => 6.0 * d,
-            ToolKind::Chamfer => d / 2.0,
-            ToolKind::Probe => 20.0,
-            _ => 3.0 * d,
-        }
-    };
-    let stickout = if tool.stickout > flutes { tool.stickout } else { flutes + (1.5 * shank).max(8.0) };
+    let Proportions { kind, d, shank, flutes, stickout } = Proportions::of(tool);
     // An ER16-sized nut above the tool, with a bit of spindle over it.
     let (nut_d, nut_h, spindle_h) = (28.0, 14.0, 10.0);
     let total = spindle_h + nut_h + stickout;
@@ -508,7 +527,7 @@ fn draw_tool(p: &egui::Painter, rect: Rect, tool: Option<&Tool>) {
 }
 
 /// Height of the tip's own shape below the straight flutes, mm.
-fn tip_height(kind: ToolKind, d: f64) -> f64 {
+pub(super) fn tip_height(kind: ToolKind, d: f64) -> f64 {
     match kind {
         ToolKind::Ball | ToolKind::Probe => d / 2.0,
         ToolKind::Bull => d / 6.0,
@@ -521,7 +540,7 @@ fn tip_height(kind: ToolKind, d: f64) -> f64 {
 
 /// Convex outline of the cutting end from `top` down to the tip at `tip`,
 /// clockwise from the top left. A chamfer's cone starts at the full diameter.
-fn cutter_outline(kind: ToolKind, cx: f32, top: f32, tip: f32, r: f32) -> Vec<Pos2> {
+pub(super) fn cutter_outline(kind: ToolKind, cx: f32, top: f32, tip: f32, r: f32) -> Vec<Pos2> {
     let arc = |centre: Pos2, radius: f32, from: f32, to: f32| -> Vec<Pos2> {
         (0..=12)
             .map(|i| {

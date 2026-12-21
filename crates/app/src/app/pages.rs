@@ -1,5 +1,5 @@
 //! The right-hand tabs besides the program listing: tool table, work
-//! offsets, probing and machine settings.
+//! offsets, probing and machine settings (the tool rack's ATC tab is in rack.rs).
 
 use eframe::egui::{self, Button, DragValue, RichText, ScrollArea, Vec2};
 use gcode::{Tool, AXIS_LETTERS};
@@ -13,15 +13,17 @@ use super::{section_title, App};
 pub(super) enum Tab {
     Program,
     Tools,
+    Atc,
     Offsets,
     Probe,
     Settings,
 }
 
 impl Tab {
-    pub(super) const ALL: [(Tab, &'static str); 5] = [
+    pub(super) const ALL: [(Tab, &'static str); 6] = [
         (Tab::Program, "Program"),
         (Tab::Tools, "Tools"),
+        (Tab::Atc, "ATC"),
         (Tab::Offsets, "Offsets"),
         (Tab::Probe, "Probe"),
         (Tab::Settings, "Settings"),
@@ -199,7 +201,7 @@ impl App {
             ui.add_space(12.0);
             self.tool_change_settings(ui);
             ui.add_space(12.0);
-            self.tool_rack_settings(ui);
+            ui.label(RichText::new("The tool rack (automatic tool change) is on the ATC tab.").size(12.0).color(MUTED));
             ui.add_space(12.0);
             self.wash_down_settings(ui);
         });

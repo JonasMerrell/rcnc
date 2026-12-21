@@ -37,7 +37,7 @@ is **part by hand, part by the rack** (below). Any other change is the guided ch
 
 A failed check stops the spindle, lifts Z to the clearance height and raises a red alarm that says
 what was found. After that rcnc no longer claims to know what is in the spindle: look, then set it
-right under **Tools > Tool rack** before the next change.
+right under **ATC** before the next change.
 
 Feed Hold or Stop during a change stops it where it is (spindle off, no lift): the nut may be half
 on. Treat that like a failed change.
@@ -46,7 +46,7 @@ The thread-following moves keep their feed whatever the feed override says. The 
 
 ## Putting the tool away at the end of a program
 
-With **Put the tool away at the end of a program** on (Tools > Tool rack; on by default, and only with
+With **Put the tool away at the end of a program** on (ATC page; on by default, and only with
 **M6 changes tools in the rack by itself** on), a program that reaches its own **M2 or M30** ends with
 the tool in the spindle going back into its pocket, as `M6 T0` would: after the program's own end moves
 (spindle and coolant already off), Z up, the drop-off, the empty check on the setter, then back over
@@ -64,7 +64,7 @@ tool comes from the rack.
   an M30 rcnc adds, so it doesn't: the tool stays in for the next try.
 - The probe, or any tool with **no pocket**, stays in the spindle, with nothing asked. So does a tool
   whose pocket is marked full, or anything when rcnc doesn't know what is in the spindle.
-- The program-start log and the Tools page say "T5 put away at the end", and the backplot draws it.
+- The program-start log and the ATC page say "T5 put away at the end", and the backplot draws it.
 
 ## Changes part by hand: a tool with no pocket
 
@@ -102,10 +102,10 @@ and a rack tool whose pocket is marked full can't be put away, so that change is
 
 **Stop / Cancel at the prompt** ends the change there: rcnc then says it **doesn't know what is in the
 spindle** (you may have taken the old tool out, or put the new one in, already), as after a failed
-change; say what is in it under Tools > Tool rack before the next change. Feed Hold at the prompt does
+change; say what is in it on the ATC page before the next change. Feed Hold at the prompt does
 nothing (nothing is moving); during the moves it stops the change like any other.
 
-The tool change window marks each step **BY HAND** or **RACK**; the Tools page lists a program's changes
+The tool change window marks each step **BY HAND** or **RACK**; the ATC page lists a program's changes
 as by the rack, part by hand, or by hand, and the backplot draws the rack's half of a mixed change.
 
 ## Before first use
@@ -127,26 +127,48 @@ Wiring and settings, in this order. Nothing here should be done with tools in th
 3. **Tool setter and stick-out check** set up as for the guided change (Tools page). The empty
    check uses each tool's pickup measurement; for a tool never measured it needs the stick-out
    check calibrated, or it is skipped (rcnc says so).
-4. **Sequence geometry** (Tools > Tool rack > Spin sequence) from the real nut and pocket:
+4. **Sequence geometry** (ATC > Spin sequence) from the real nut and pocket:
    thread length = turns from the first catch to snug x 1.5; lock height = how far the pocket's dogs
    stand above its floor.
 5. **Teach each pocket.** Screw a nut (with a collet and a short tool or pin) fully onto the
    spindle by hand. Home. Jog over the pocket and down into it until the nut just rests on the
    pocket's floor, centred (the nut turns freely by hand between the dogs, the same gap all round).
-   Press **Teach here** on that pocket's row: X, Y and the seat Z are taken. Repeat per pocket, or
-   teach the two end pockets and type the ones between (50 mm pitch on the rev G rack). Set each row's tool number
-   and kind (the probe's pocket: *Probe*).
+   Click that pocket in the ATC page's picture and press **Teach here**: X, Y and the seat Z are taken.
+   Repeat per pocket, or teach the two end pockets and type the ones between (50 mm pitch on the rev G
+   rack). **Add a pocket** puts a new one a pitch to the right of the rightmost, marked *not taught*
+   until it is taught or its position typed in. Pick each pocket's tool from the tool table (picking
+   one that lives in another pocket moves it) and its kind (the probe's pocket: *Probe*, set by
+   itself when the probe's tool number is picked).
 6. **Clearance Z** high enough to carry the longest tool over the rack; the page says the minimum.
    rcnc refuses a change if the top of Z is lower than that.
 7. **Approach offset**: where the spindle comes in from, relative to the pocket's Y (signed). rcnc
    refuses settings whose approach point is past the Y home switch.
-8. Say what is where: **In the spindle** (Set / Empty / Not known) and the **In its pocket** ticks.
+8. Say what is where: **In the spindle** (Set / Empty / Not known) and, per pocket, **In its pocket**.
 9. Tick **M6 changes tools in the rack by itself**. If a setting is wrong the tick is refused and
    the log says why.
 
+## The ATC page
+
+![The ATC page](atc-tab.png)
+
+The rack drawn as seen from the front of the machine: one column per pocket, left to right by machine
+X, numbered from the left. Each shows the tool that lives there (number, diameter, kind, description)
+hanging from its nut, drawn to one scale from the tool table's diameter and flute length:
+
+- **solid**: the tool is in its pocket; **dashed outline**: the pocket is marked empty; **green with an
+  arrow**: that tool is in the spindle (the spindle's own card is to the left of the rack);
+- **amber frame, "not taught"**: the pocket's position is a guess (added with **Add a pocket**) or still
+  the machine origin;
+- **"no length"**: the tool was never measured on the setter at a pickup and has no length in the table;
+- **blue dot**: the loaded program uses that tool. *This program needs* lists the program's tools:
+  green in the rack or spindle, amber with a pocket marked empty, red with no pocket (changed by hand).
+
+Click a pocket to pick its tool, kind and position, teach it, say whether its tool is in it, or
+remove it. The rack can be changed only while the machine is idle.
+
 ## First-run checklist
 
-1. `--sim --sim-rack` on the PC first: run the job; the Tools page shows which changes the rack
+1. `--sim --sim-rack` on the PC first: run the job; the ATC page shows which changes the rack
    makes, which are part by hand and which are by hand, and the backplot draws the rack's moves.
 2. On the mill, rack empty, spindle empty, feed override low: MDI `T1 M6` with T1 marked *in its
    pocket* but the pocket really empty. Watch the whole path with a hand on Stop. It ends with
@@ -196,7 +218,7 @@ Wiring and settings, in this order. Nothing here should be done with tools in th
 | `heard_rpm_check` | false | Stop a change if the transducer hears the spindle more than 40 % off the asked speed just before a hit. **Untried**: whether the transducer can hear ~1500 rpm is not known. |
 
 What rcnc remembers (state.json, `atc`): the tool in the spindle, which tools are in their pockets,
-and each tool's last setter touch. It is restored at start-up; correct it on the Tools page if a
+and each tool's last setter touch. It is restored at start-up; correct it on the ATC page if a
 tool was moved by hand while rcnc was closed.
 
 ## The touch probe's pocket
@@ -219,9 +241,9 @@ tool was moved by hand while rcnc was closed.
 ## Stick-out and tools that move in their collet
 
 - **True stick-out.** Screw a nut with an empty collet on by hand (never tighten an empty collet) and press
-  "Touch the empty collet off on the setter" (Tool rack page, Rack travel and checks). rcnc remembers where it
+  "Touch the empty collet off on the setter" (ATC page, Rack travel and checks). rcnc remembers where it
   touched (`tool_change.empty_touch_z`). A tool's tip touches the setter its stick-out higher than that, so every
-  tool measured afterwards reports its true stick-out; the pockets table shows it for each tool. The touch is
+  tool measured afterwards reports its true stick-out; a pocket shows it for its tool when clicked. The touch is
   refused if any tool measured before touched lower than this one: something is still in the collet. Z zero
   is not changed. The same value can still be set from a measured tool whose stick-out is known (Tools page).
 - **A tool that moved.** The first time a tool is picked up and measured, its length is accepted. Each later

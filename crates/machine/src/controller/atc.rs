@@ -6,7 +6,7 @@
 //! the spindle stopped. The moves that follow a turning thread keep their feed whatever the feed
 //! override says (`Step::FeedTo`). Any failed check stops the spindle, lifts Z to the clearance
 //! height and raises an alarm that says what was found; rcnc then no longer claims to know what is
-//! in the spindle until the operator says (Tools page).
+//! in the spindle until the operator says (ATC page).
 //!
 //! A change between a tool with a pocket and one without (the touch probe, say) is made half by
 //! hand: the operator takes the old tool out at the guided change position, and the rack fetches the
@@ -90,7 +90,7 @@ impl Controller {
             ),
             _ => String::new(),
         };
-        format!("{e}.{hint} The spindle was stopped. rcnc no longer knows what is in the spindle or that pocket: look, then set the rack right on the Tools page before the next change")
+        format!("{e}.{hint} The spindle was stopped. rcnc no longer knows what is in the spindle or that pocket: look, then set the rack right on the ATC page before the next change")
     }
 
     pub(super) fn start_atc_change(&mut self, tool: u32, line: Option<usize>) {
@@ -285,14 +285,14 @@ impl Controller {
             (Some(face), _) => face - 1.0,
             (None, Some(hit)) => {
                 self.info(format!(
-                    "Tool rack: the empty check can find T{out} but not a bare collet nut left on the spindle: the stick-out check isn't calibrated (Tools page)"
+                    "Tool rack: the empty check can find T{out} but not a bare collet nut left on the spindle: the stick-out check isn't calibrated (ATC page)"
                 ));
                 hit - s.empty_check_depth
             }
             (None, None) => {
                 empty(self);
                 self.info(format!(
-                    "Tool rack: T{out} taken out by hand, but the spindle can't be checked empty: T{out} wasn't measured on the setter and the stick-out check isn't calibrated (Tools page)"
+                    "Tool rack: T{out} taken out by hand, but the spindle can't be checked empty: T{out} wasn't measured on the setter and the stick-out check isn't calibrated (ATC page)"
                 ));
                 return vec![up];
             }
@@ -315,7 +315,7 @@ impl Controller {
                     return Ok(vec![go(2, c.atc_clearance(), c.config.probing.travel_feed)]);
                 }
                 c.atc_fail(format!(
-                    "Something is still on the spindle after T{out} was to be taken out by hand (a tool, or a collet nut): the setter was touched at machine Z{}. Threading a nut onto it would crash. Take it off, set the spindle Empty on the Tools page, then change tools again",
+                    "Something is still on the spindle after T{out} was to be taken out by hand (a tool, or a collet nut): the setter was touched at machine Z{}. Threading a nut onto it would crash. Take it off, set the spindle Empty on the ATC page, then change tools again",
                     fmt(hit)
                 ))
             }),
@@ -431,7 +431,7 @@ impl Controller {
             (None, None) => {
                 done(self);
                 self.info(format!(
-                    "Tool rack: T{tool} put away, but the spindle can't be checked empty: T{tool} was never measured here and the stick-out check isn't calibrated (Tools page)"
+                    "Tool rack: T{tool} put away, but the spindle can't be checked empty: T{tool} was never measured here and the stick-out check isn't calibrated (ATC page)"
                 ));
                 return vec![];
             }
@@ -652,7 +652,7 @@ mod tests {
         let mut c = crate::sim::dmc2_sim_config();
         let world = Simulator::new(Arc::new(ManualClock::default())).world;
         let at = |axis: usize, mm: f64| homed_position(&c, &world, axis, mm);
-        let pocket = |tool, x: f64, kind| Pocket { tool, x: at(0, x), y: at(1, 250.0), seat_z: at(2, 60.0), kind };
+        let pocket = |tool, x: f64, kind| Pocket { tool, x: at(0, x), y: at(1, 250.0), seat_z: at(2, 60.0), kind, guessed: false };
         let atc = AtcSettings {
             enabled: true,
             pockets: vec![pocket(1, 100.0, PocketKind::Tool), pocket(2, 140.0, PocketKind::Tool), pocket(99, 60.0, PocketKind::Probe)],
@@ -837,7 +837,7 @@ mod tests {
         assert_eq!(s.mode, Mode::Alarm, "{:?}", s.log);
         let alarm = s.alarm.unwrap();
         assert!(alarm.contains("T1 is still in the spindle after 2 releases"), "{alarm}");
-        assert!(alarm.contains("set the rack right on the Tools page"), "{alarm}");
+        assert!(alarm.contains("set the rack right on the ATC page"), "{alarm}");
         assert_eq!(s.spindle, gcode::Spindle::Off);
         assert!((s.machine[2] - c.config.atc.clearance_z).abs() < 0.01, "{:?}", s.machine);
         // rcnc no longer claims to know what's in the spindle, and T2 was never touched
@@ -1318,7 +1318,7 @@ mod tests {
         assert!(logged(&c, "Program finished"), "{:?}", s.log);
         let alarm = s.alarm.unwrap();
         assert!(alarm.contains("Tool change failed: T1 is still in the spindle after 2 releases"), "{alarm}");
-        assert!(alarm.contains("set the rack right on the Tools page"), "{alarm}");
+        assert!(alarm.contains("set the rack right on the ATC page"), "{alarm}");
         assert_eq!(s.spindle, gcode::Spindle::Off);
         assert!(s.machine[2] >= c.config.atc.clearance_z - 0.01, "{:?}", s.machine);
         assert!(!s.atc.spindle_empty && s.loaded_tool == 0);

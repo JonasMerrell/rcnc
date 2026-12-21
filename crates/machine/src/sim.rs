@@ -273,7 +273,7 @@ pub fn add_demo_rack(c: &mut MachineConfig) {
     c.atc.pockets = [(probe, 60.0, PocketKind::Probe), (1, 100.0, PocketKind::Tool), (2, 140.0, PocketKind::Tool), (3, 180.0, PocketKind::Tool)]
         .into_iter()
         .filter(|p| p.0 != 0)
-        .map(|(tool, x, kind)| Pocket { tool, x: at(c, 0, x), y, seat_z: seat, kind })
+        .map(|(tool, x, kind)| Pocket { tool, x: at(c, 0, x), y, seat_z: seat, kind, guessed: false })
         .collect();
     c.atc.clearance_z = at(c, 2, 125.0);
     // the pockets are near the simulator's Y home end: approached from below (the default +45 is past
