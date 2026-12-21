@@ -42,7 +42,7 @@ The Program page lists the loaded program's **operations**: each one's name, too
 
 ## Z homes on the tool setter
 
-With a dead Z home sensor, set Z's `home_method` to `tool_setter`. **Ref All Home** then opens a dialog: with the spindle jogged up and bare (no tool, collet or nut), Y and X home on their sensors and the bare spindle nose is touched off on the tool setter, a little off its centre so the cap meets the nose's face; Z is set so that touch reads the captured `setter_home.nose_z`. Setup, the one-time capture and what a homing error would shift: `docs/z-home-on-setter.md`.
+With a dead Z home sensor, set Z's `home_method` to `tool_setter`. **Ref All Home** then opens a dialog: with the spindle jogged up and bare (no tool, collet or nut), Y and X home on their sensors and the bare spindle nose is touched off on the tool setter, a little off its centre so the cap meets the nose's face; Z is set so that touch reads the captured `setter_home.nose_z`. The first time, Z is set by hand at a known height (**Set Z here**) and `nose_z` is captured from it. Setup, that first capture and what a homing error would shift: `docs/z-home-on-setter.md`.
 
 ## Setup sheets
 

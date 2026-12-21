@@ -21,5 +21,5 @@ pub use controller::{
     AutoChangeView, CalibrateStage, CalibrateView, Command, HomeTestView, home_test_stats, ProbeCalShape, ProbeCalStage, ProbeCalTarget, ProbeCalView, Controller, ControllerHandle, SnapshotTap, FindStockStage, FindStockView, FindViseStage, FindViseView, ProbeChecksView, ProbeRetryView, Mode, Snapshot, StockFound, ToolChangeStage,
     ToolChangeView, STOCK_REFERENCE,
 };
-pub use setterhome::{SetterHomeSettings, SetterTouch};
+pub use setterhome::SetterHomeSettings;
 pub use probing::{FindStockSettings, ProbeCalibration, ViseLocation, ViseSettings, ProbeJob, ProbeSettings, ToolSetter, ZReference};

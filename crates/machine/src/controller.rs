@@ -170,9 +170,12 @@ pub enum Command {
     AtcSetPocket { tool: u32, full: bool },
     /// The spindle speed the transducer hears now (None: not heard), for the tool rack's checks.
     SpindleHeard(Option<f64>),
-    /// Z homes on the tool setter: the operator has jogged the spindle up clear and says what is in it
-    /// (normally nothing). Homes Y and X, then Z on the setter (see [`crate::setterhome`]).
-    HomeZOnSetter(crate::setterhome::SetterTouch),
+    /// Z homes on the tool setter: the operator has jogged the spindle up clear and says it is bare.
+    /// Homes Y and X, then Z on the setter (see [`crate::setterhome`]).
+    HomeZOnSetter,
+    /// Z homes on the tool setter: the operator says Z is at this machine Z now (by hand, against a
+    /// known height), so `nose_z` can be captured the first time. Z counts as homed from here.
+    SetZHere(f64),
     /// With Z homed and the spindle bare (the operator says): touch the bare nose off on the setter and
     /// keep where it touched as `setter_home.nose_z`.
     CaptureNoseZ,
@@ -710,7 +713,7 @@ impl Controller {
         self.routine_until = None;
         self.routine_resume = None;
         self.tool_change = None;
-        self.z_home.pending = None;
+        self.z_home.pending = false;
         self.find_stock = None;
         self.calibrate = None;
         self.probe_cal = None;
@@ -942,7 +945,8 @@ impl Controller {
             Command::AtcSetPocket { tool, full } => self.atc_set_pocket(tool, full),
             Command::SpindleHeard(rpm) => self.heard_rpm = rpm.map(|r| (r, self.clock.now())),
             Command::FindStockOverStock => self.find_stock_over_stock(),
-            Command::HomeZOnSetter(with) => self.start_setter_home(with),
+            Command::HomeZOnSetter => self.start_setter_home(),
+            Command::SetZHere(z) => self.set_z_here(z),
             Command::CaptureNoseZ => self.start_nose_capture(),
             Command::SetAirCut(lift) => {
                 if !self.is_ready() {
@@ -1673,7 +1677,7 @@ impl Controller {
         };
         self.home
             .retain(|&a| self.config.axes.get(a).is_some_and(|a| a.enabled && a.home_switch().is_some()));
-        if self.config.z_homes_on_setter() && matches!(axis, None | Some(2)) && self.z_home.pending.is_none() {
+        if self.config.z_homes_on_setter() && matches!(axis, None | Some(2)) && !self.z_home.pending {
             self.info("Z homes on the tool setter, not on a sensor: use the Home button's Home Z on the setter, with the spindle up clear and bare");
         }
         if self.home.is_empty() {
@@ -1833,8 +1837,8 @@ impl Controller {
                     self.mode = Mode::Idle;
                     self.sync_position();
                     // Y and X are homed: Z on the tool setter next, if that is what they were homed for
-                    if let Some(with) = self.z_home.pending.take() {
-                        self.setter_touch(with, false);
+                    if std::mem::take(&mut self.z_home.pending) {
+                        self.setter_touch(false);
                     }
                     return;
                 }

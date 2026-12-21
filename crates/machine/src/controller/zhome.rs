@@ -2,13 +2,13 @@
 
 use super::{Controller, Mode};
 use crate::probing::{self, Routine, Step};
-use crate::setterhome::{self, SetterTouch};
+use crate::setterhome;
 
 /// The controller's state for homing Z on the setter.
 #[derive(Debug, Default)]
 pub(super) struct ZHome {
-    /// Y and X are homing first; then Z homes on the setter with this touching it.
-    pub pending: Option<SetterTouch>,
+    /// Y and X are homing first; then Z homes on the setter.
+    pub pending: bool,
     /// The "Z has no top limit" warning was given for this unhomed spell.
     pub warned_jog: bool,
 }
@@ -31,26 +31,26 @@ impl Controller {
         self.config.setter_home.unhomed_jog
     }
 
-    /// Home Y and X, then Z on the setter with `with` touching it. The operator says the spindle is up
-    /// clear and holds nothing else. Refused, with nothing moved, unless everything it needs is there.
-    pub(super) fn start_setter_home(&mut self, with: SetterTouch) {
+    /// Home Y and X, then Z on the setter with the bare nose. The operator says the spindle is up clear
+    /// and bare. Refused, with nothing moved, unless everything it needs is there.
+    pub(super) fn start_setter_home(&mut self) {
         let check = if self.config.z_homes_on_setter() {
-            with.reference(&self.config).and_then(|_| self.setter_touch_check())
+            setterhome::nose_reference(&self.config).and_then(|_| self.setter_touch_check())
         } else {
             Err("Z homes on its sensor (Settings: Z homes on the tool setter)".into())
         };
         if let Err(e) = check {
             return self.info(format!("Home Z on the setter refused: {e}"));
         }
-        self.info(format!("Home Z on the tool setter with {}: homing Y and X first", with.what()));
+        self.info("Home Z on the tool setter with the bare spindle nose: homing Y and X first");
         if let Some(t) = &mut self.home_test {
             t.running = false;
         }
         let first = setterhome::sensor_axes_first(&self.config);
         if first.is_empty() {
-            return self.setter_touch(with, false);
+            return self.setter_touch(false);
         }
-        self.z_home.pending = Some(with);
+        self.z_home.pending = true;
         self.home = first.into();
         self.mode = Mode::Homing;
         self.home_phase = super::HomePhase::Seek;
@@ -62,12 +62,12 @@ impl Controller {
         let check = if self.homed[..3].iter().all(|h| *h) {
             self.setter_touch_check()
         } else {
-            Err("home the machine first (for the first capture: Home Z on the setter with the empty collet, docs/z-home-on-setter.md)".into())
+            Err("home the machine first (for the first capture: home X and Y, then Set Z here, docs/z-home-on-setter.md)".into())
         };
         if let Err(e) = check {
             return self.info(format!("Capture the bare nose's setter touch refused: {e}"));
         }
-        self.setter_touch(SetterTouch::Nose, true);
+        self.setter_touch(true);
     }
 
     /// What every setter touch with an unknown or bare spindle needs.
@@ -99,9 +99,9 @@ impl Controller {
         Ok(())
     }
 
-    /// Over the setter, search down slowly for it, measure the touch, then set Z from it (`capture`:
-    /// keep it as the bare nose's touch instead). Y and X are homed.
-    pub(super) fn setter_touch(&mut self, with: SetterTouch, capture: bool) {
+    /// Over the setter, search down slowly for it with the bare nose, measure the touch, then set Z from
+    /// it (`capture`: keep it as the bare nose's touch instead). Y and X are homed.
+    pub(super) fn setter_touch(&mut self, capture: bool) {
         let a = self.config.axes[2].clone();
         let s = self.config.probing.clone();
         let was_homed = self.homed[2];
@@ -124,11 +124,10 @@ impl Controller {
             a.home_position
         };
         let search = setterhome::search_distance(&a, from);
-        let [x, y] = with.xy(&self.config);
+        let [x, y] = setterhome::nose_xy(&self.config);
         let feed = self.config.setter_home.search_feed;
         self.info(format!(
-            "Setter touch with {}: over X{x:.3} Y{y:.3}, then down at {feed:.0} mm/min, at most {search:.1} mm",
-            with.what()
+            "Setter touch with the bare spindle nose: over X{x:.3} Y{y:.3}, then down at {feed:.0} mm/min, at most {search:.1} mm"
         ));
         steps.push(probing::guarded_to(&s, 0, x));
         steps.push(probing::guarded_to(&s, 1, y));
@@ -137,11 +136,11 @@ impl Controller {
         steps.extend(probing::setter_slow(&s));
         let travel = (s.setter.travel_z, s.travel_feed);
         steps.push(Step::Then(Box::new(move |c, hits| {
-            let hit = probing::setter_reading(&s, hits)?;
+            let hit = probing::setter_reading(c, &s, hits)?;
             if capture {
                 c.keep_nose_z(hit)?;
             } else {
-                c.set_z_from_setter(with, hit, was_homed)?;
+                c.set_z_from_setter(hit, was_homed)?;
             }
             let to = travel.0.max(c.machine_position()[2]);
             Ok(vec![Step::MoveTo { axis: 2, to, feed: travel.1, guarded: false }])
@@ -156,10 +155,22 @@ impl Controller {
 
     /// The setter was touched at `hit` (machine Z as counted so far): move Z's counter so the touch
     /// reads its reference, and Z is homed.
-    fn set_z_from_setter(&mut self, with: SetterTouch, hit: f64, was_homed: bool) -> Result<(), String> {
-        let reference = with.reference(&self.config)?;
+    fn set_z_from_setter(&mut self, hit: f64, was_homed: bool) -> Result<(), String> {
+        let reference = setterhome::nose_reference(&self.config)?;
+        let shift = self.shift_z(reference, hit)?;
+        let counted = if was_homed { format!("by the last home ({shift:+.3} mm off)") } else { "counting from the top of Z".into() };
+        self.info(format!(
+            "Z homed on the tool setter: the bare spindle nose touched at Z{hit:.4} {counted}; its reference is Z{reference:.4}, so Z's counter moved {shift:+.4} mm. Top of Z limited at Z{:.3}",
+            self.config.axes[2].home_position,
+        ));
+        Ok(())
+    }
+
+    /// Move Z's counter so what reads `now` reads `reference`, and Z counts as homed with its top
+    /// limited where the sensor home left it. Returns the shift, mm.
+    fn shift_z(&mut self, reference: f64, now: f64) -> Result<f64, String> {
         let a = self.config.axes[2].clone();
-        let d = setterhome::shift_steps(reference, hit, a.steps_per_unit);
+        let d = setterhome::shift_steps(reference, now, a.steps_per_unit);
         let mut pos = self.status.position;
         pos[2] += d;
         self.backend.set_position(pos).map_err(|e| format!("could not set Z: {e}"))?;
@@ -168,17 +179,32 @@ impl Controller {
         self.homed[2] = true;
         self.z_home.warned_jog = false;
         if a.home_positive {
-            // the top of Z is limited where the sensor home left it
             self.z_top = Some(a.home_position);
         }
-        let shift = d as f64 / a.steps_per_unit;
-        let counted = if was_homed { format!("by the last home ({shift:+.3} mm off)") } else { "counting from the top of Z".into() };
-        self.info(format!(
-            "Z homed on the tool setter: {} touched at Z{hit:.4} {counted}; its reference is Z{reference:.4}, so Z's counter moved {shift:+.4} mm. Top of Z limited at Z{:.3}",
-            with.what(),
-            a.home_position,
-        ));
-        Ok(())
+        Ok(d as f64 / a.steps_per_unit)
+    }
+
+    /// "Set Z here": the operator has jogged Z by hand to a known machine Z `z` (for the first capture of
+    /// `nose_z`). Z counts as homed from it: as good as that height, and nothing checks it.
+    pub(super) fn set_z_here(&mut self, z: f64) {
+        let check = if !self.config.z_homes_on_setter() {
+            Err("Z homes on its sensor".to_string())
+        } else if !self.is_ready() {
+            Err("the machine must be idle and out of reset".into())
+        } else {
+            setterhome::check_set_z_here(&self.config.axes[2], z)
+        };
+        if let Err(e) = check {
+            return self.info(format!("Set Z here refused: {e}"));
+        }
+        let now = self.machine_position()[2];
+        let was = if self.homed[2] { format!(" (it read Z{now:.3})") } else { String::new() };
+        match self.shift_z(z, now) {
+            Ok(_) => self.info(format!(
+                "Z set by hand: the spindle is at machine Z{z:.3} now{was}. Z counts as homed, only as well as that height was found. Next: Capture the bare nose's touch"
+            )),
+            Err(e) => self.raise(format!("Set Z here failed: {e}")),
+        }
     }
 
     /// Keep `hit` as the bare nose's setter touch.
@@ -206,8 +232,7 @@ mod tests {
 
     use super::super::{Command, Controller, Mode};
     use crate::config::{HomeMethod, MachineConfig};
-    use crate::setterhome::SetterTouch;
-    use crate::sim::{ManualClock, Simulator};
+        use crate::sim::{ManualClock, Simulator};
 
     fn run_until_idle(c: &mut Controller, clock: &ManualClock, max_seconds: f64) {
         let mut t = 0.0;
@@ -273,7 +298,7 @@ mod tests {
         let clock = Arc::new(ManualClock::default());
         let mut c = connect(config.clone(), sim_with_setter(&clock), &clock);
         // nothing captured yet: refused, nothing moves
-        c.handle(Command::HomeZOnSetter(SetterTouch::Nose));
+        c.handle(Command::HomeZOnSetter);
         assert_eq!(c.mode(), Mode::Idle);
         assert!(log_has(&c, "hasn't been captured yet"));
         c.config.setter_home.nose_z = Some(nose);
@@ -283,12 +308,12 @@ mod tests {
         assert!(log_has(&c, "Home Z on the setter, with the spindle up clear and bare"));
         // a tool in the spindle (by rcnc's record): refused
         c.atc.spindle_tool = 3;
-        c.handle(Command::HomeZOnSetter(SetterTouch::Nose));
+        c.handle(Command::HomeZOnSetter);
         assert_eq!(c.mode(), Mode::Idle);
         assert!(log_has(&c, "rcnc has T3 in the spindle"));
         c.atc.spindle_tool = 0;
 
-        c.handle(Command::HomeZOnSetter(SetterTouch::Nose));
+        c.handle(Command::HomeZOnSetter);
         assert_eq!(c.mode(), Mode::Homing);
         run_until_idle(&mut c, &clock, 300.0);
         let s = c.snapshot();
@@ -304,28 +329,40 @@ mod tests {
         run_until_idle(&mut c, &clock, 200.0);
         assert!((c.config.setter_home.nose_z.unwrap() - nose).abs() <= 0.0051, "{:?}", c.snapshot().log);
         // and homing again says how far Z was off
-        c.handle(Command::HomeZOnSetter(SetterTouch::Nose));
+        c.handle(Command::HomeZOnSetter);
         run_until_idle(&mut c, &clock, 300.0);
         assert!(log_has(&c, "by the last home ("), "{:?}", c.snapshot().log);
     }
 
     #[test]
-    fn the_empty_collet_homes_z_for_the_first_capture() {
+    fn set_z_here_then_capture_the_first_time() {
         let mut config = config();
         config.axes[2].home_method = HomeMethod::ToolSetter;
-        // the sim's setter plane is one height: the empty collet "touches" where the bare nose does
-        config.tool_change.empty_touch_z = Some(-58.995);
         let clock = Arc::new(ManualClock::default());
         let mut c = connect(config, sim_with_setter(&clock), &clock);
-        c.handle(Command::HomeZOnSetter(SetterTouch::EmptyCollet));
-        run_until_idle(&mut c, &clock, 300.0);
+        // X and Y home on their sensors as ever; Z stays unhomed
+        c.handle(Command::Home(None));
+        run_until_idle(&mut c, &clock, 200.0);
+        assert_eq!(c.homed[..3], [true, true, false]);
+        c.handle(Command::CaptureNoseZ);
+        assert!(log_has(&c, "Set Z here"));
+        // outside Z's travel: refused
+        c.handle(Command::SetZHere(20.0));
+        assert!(!c.homed[2] && log_has(&c, "Set Z here refused"));
+        // wherever the sim's Z sits, say it is at Z-10
+        let counted = c.machine_position()[2];
+        c.handle(Command::SetZHere(-10.0));
         assert!(c.homed[2], "{:?}", c.snapshot().log);
-        assert!(log_has(&c, "Setter touch with the collet nut with an empty collet: over X100.000 Y400.000"));
-        // the bare nose must touch lower than the empty collet: here it can't, so nothing is kept
+        assert_eq!(c.z_ceiling(), Some(8.0));
         c.handle(Command::CaptureNoseZ);
         run_until_idle(&mut c, &clock, 200.0);
-        assert!(log_has(&c, "is a nut or collet still on the nose?"), "{:?}", c.snapshot().log);
-        assert_eq!(c.config.setter_home.nose_z, None);
+        let got = c.config.setter_home.nose_z.unwrap_or_else(|| panic!("{:?}", c.snapshot().log));
+        assert!(log_has(&c, "Z set by hand: the spindle is at machine Z-10.000"));
+        assert!(got < -10.0 && got > -130.0, "{got} (Z was counted at {counted})");
+        // and from then on Z homes on it, to a step or two
+        c.handle(Command::HomeZOnSetter);
+        run_until_idle(&mut c, &clock, 300.0);
+        assert!(log_has(&c, "by the last home (+0.00") || log_has(&c, "by the last home (-0.00"), "{:?}", c.snapshot().log);
     }
 
     #[test]
@@ -338,7 +375,7 @@ mod tests {
         // the dead sensor reads on all the time
         sim.stuck_inputs.push(config.axes[2].home_input.unwrap());
         let mut c = connect(config, sim, &clock);
-        c.handle(Command::HomeZOnSetter(SetterTouch::Nose));
+        c.handle(Command::HomeZOnSetter);
         run_until_idle(&mut c, &clock, 300.0);
         let s = c.snapshot();
         assert_eq!(s.mode, Mode::Idle, "{:?} {:?}", s.alarm, s.log);

@@ -10,7 +10,7 @@
 //! 4. the usual slow setter touches find where the nose trips the setter;
 //! 5. Z is set so that touch reads `nose_z`, and the top of Z is limited again at the old home position.
 //!
-//! `nose_z` is captured once, with Z homed another way (see [`SetterTouch::EmptyCollet`]).
+//! `nose_z` is captured once, with Z set by hand at a known height first ("Set Z here").
 
 use serde::{Deserialize, Serialize};
 
@@ -41,51 +41,34 @@ impl Default for SetterHomeSettings {
     }
 }
 
-/// What touches the setter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SetterTouch {
-    /// The bare spindle nose, `offset` off the setter's centre: the normal setter home.
-    Nose,
-    /// The collet nut with an empty collet, on the setter's centre, set to read
-    /// `tool_change.empty_touch_z`: only to home Z once so that `nose_z` can be captured.
-    EmptyCollet,
+/// Machine X, Y over the setter where the bare nose touches it.
+pub fn nose_xy(c: &MachineConfig) -> [f64; 2] {
+    let s = &c.probing.setter;
+    [s.x + c.setter_home.offset[0], s.y + c.setter_home.offset[1]]
 }
 
-impl SetterTouch {
-    pub fn what(self) -> &'static str {
-        match self {
-            SetterTouch::Nose => "the bare spindle nose",
-            SetterTouch::EmptyCollet => "the collet nut with an empty collet",
-        }
-    }
+/// The machine Z the bare nose's touch must read once Z is homed, or why there is none.
+pub fn nose_reference(c: &MachineConfig) -> Result<f64, String> {
+    c.setter_home.nose_z.ok_or_else(|| {
+        "the bare nose's setter touch (setter_home.nose_z) hasn't been captured yet: see docs/z-home-on-setter.md".to_string()
+    })
+}
 
-    /// Machine X, Y over the setter for this touch.
-    pub fn xy(self, c: &MachineConfig) -> [f64; 2] {
-        let s = &c.probing.setter;
-        match self {
-            SetterTouch::Nose => [s.x + c.setter_home.offset[0], s.y + c.setter_home.offset[1]],
-            SetterTouch::EmptyCollet => [s.x, s.y],
-        }
+/// Why machine Z `z`, typed in for where Z is now ("Set Z here", for the first capture), can't be
+/// right: it must lie inside Z's travel, at or under the old home position.
+pub fn check_set_z_here(a: &AxisConfig, z: f64) -> Result<(), String> {
+    let top = a.home_position.max(a.soft_min);
+    if !z.is_finite() || z < a.soft_min || z > top {
+        return Err(format!("Z{z:.3} is outside Z's travel (Z{:.1} to Z{top:.1})", a.soft_min));
     }
-
-    /// The machine Z this touch must read once Z is homed, or why there is none.
-    pub fn reference(self, c: &MachineConfig) -> Result<f64, String> {
-        match self {
-            SetterTouch::Nose => c.setter_home.nose_z.ok_or_else(|| {
-                "the bare nose's setter touch (setter_home.nose_z) hasn't been captured yet: see docs/z-home-on-setter.md".to_string()
-            }),
-            SetterTouch::EmptyCollet => c.tool_change.empty_touch_z.ok_or_else(|| {
-                "the empty collet's setter touch (tool_change.empty_touch_z) was never calibrated".to_string()
-            }),
-        }
-    }
+    Ok(())
 }
 
 /// The nose's touch point must be no closer to any rack pocket than the setter's centre is, so the
 /// offset never takes the spindle nearer the rack than measuring a tool does.
 pub fn offset_clear_of_rack(c: &MachineConfig) -> Result<(), String> {
     let s = &c.probing.setter;
-    let at = SetterTouch::Nose.xy(c);
+    let at = nose_xy(c);
     for p in &c.atc.pockets {
         let centre = (p.x - s.x).hypot(p.y - s.y);
         let touch = (p.x - at[0]).hypot(p.y - at[1]);
@@ -151,15 +134,22 @@ mod tests {
     }
 
     #[test]
-    fn the_nose_touches_off_centre_the_collet_on_centre() {
+    fn the_nose_touches_off_centre() {
         let mut c = MachineConfig::dmc2();
-        assert_eq!(SetterTouch::Nose.xy(&c), [-5.0, 300.5]);
-        assert_eq!(SetterTouch::EmptyCollet.xy(&c), [-5.0, 289.0]);
-        assert!(SetterTouch::Nose.reference(&c).is_err());
+        assert_eq!(nose_xy(&c), [-5.0, 300.5]);
+        assert!(nose_reference(&c).is_err());
         c.setter_home.nose_z = Some(-118.0);
-        assert_eq!(SetterTouch::Nose.reference(&c), Ok(-118.0));
-        c.tool_change.empty_touch_z = Some(-107.4);
-        assert_eq!(SetterTouch::EmptyCollet.reference(&c), Ok(-107.4));
+        assert_eq!(nose_reference(&c), Ok(-118.0));
+    }
+
+    #[test]
+    fn set_z_here_stays_inside_the_travel() {
+        let a = MachineConfig::dmc2().axes[2].clone();
+        assert!(check_set_z_here(&a, 8.0).is_ok());
+        assert!(check_set_z_here(&a, -95.2).is_ok());
+        assert!(check_set_z_here(&a, 8.5).is_err());
+        assert!(check_set_z_here(&a, -131.0).is_err());
+        assert!(check_set_z_here(&a, f64::NAN).is_err());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! the operator confirms the spindle is up clear and bare, then Y, X and Z home.
 
 use eframe::egui::{self, Button, RichText, Vec2};
-use machine::{Command, Mode, SetterTouch, Snapshot};
+use machine::{Command, Mode, Snapshot};
 
 use super::palette::*;
 use super::App;
@@ -14,6 +14,8 @@ pub(super) struct ZHomeDialog {
     clear: bool,
     /// The operator says the spindle is bare: no tool, no collet, no nut.
     bare: bool,
+    /// The machine Z typed in for "Set Z here" (first capture only).
+    set_z: String,
 }
 
 /// The tool in the spindle by rcnc's record (0: none or not known).
@@ -105,7 +107,7 @@ impl App {
                 let why = not_ready(&s, &d);
                 ui.horizontal(|ui| {
                     if ui.add_enabled(why.is_none(), Button::new(RichText::new("Home Y, X, then Z on the setter").color(GREEN).strong())).clicked() {
-                        send.push(Command::HomeZOnSetter(SetterTouch::Nose));
+                        send.push(Command::HomeZOnSetter);
                         close = true;
                     }
                     if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -127,15 +129,20 @@ impl App {
                         send.push(Command::CaptureNoseZ);
                         close = true;
                     }
-                    let can = s.config.tool_change.empty_touch_z.is_some() && s.mode == Mode::Idle && d.clear && tool_in(&s) == 0;
-                    if ui
-                        .add_enabled(can, Button::new("First time: home Z with the collet nut and an empty collet on"))
-                        .on_hover_text("Homes Z on the setter's centre with the nut and an empty collet on, from the empty collet's calibrated touch (tool_change.empty_touch_z). Then take the nut off and Capture now.")
-                        .clicked()
-                    {
-                        send.push(Command::HomeZOnSetter(SetterTouch::EmptyCollet));
-                        close = true;
-                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("First time only: home X and Y, jog Z by hand to a height you know (a rack pocket's seat_z with a nut on, or the top of Z at Z+8), type it in and Set Z here. Then Capture now.")
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("The spindle is at machine Z");
+                        ui.add(egui::TextEdit::singleline(&mut d.set_z).desired_width(80.0));
+                        let z = d.set_z.trim().parse::<f64>().ok().filter(|z| z.is_finite());
+                        if ui.add_enabled(z.is_some() && s.mode == Mode::Idle, Button::new("Set Z here")).clicked() {
+                            send.push(Command::SetZHere(z.unwrap_or_default()));
+                        }
+                    });
                 });
             });
         for c in send {
@@ -166,13 +173,13 @@ mod tests {
 
     #[test]
     fn home_needs_the_capture_a_bare_spindle_and_both_checks() {
-        let ticked = || ZHomeDialog { clear: true, bare: true };
+        let ticked = || ZHomeDialog { clear: true, bare: true, ..Default::default() };
         let mut s = snapshot();
         assert!(not_ready(&s, &ticked()).unwrap().contains("hasn't been captured"));
         s.config.setter_home.nose_z = Some(-118.0);
         assert_eq!(not_ready(&s, &ticked()), None);
-        assert!(not_ready(&s, &ZHomeDialog { clear: false, bare: true }).is_some());
-        assert!(not_ready(&s, &ZHomeDialog { clear: true, bare: false }).is_some());
+        assert!(not_ready(&s, &ZHomeDialog { clear: false, bare: true, ..Default::default() }).is_some());
+        assert!(not_ready(&s, &ZHomeDialog { clear: true, bare: false, ..Default::default() }).is_some());
         s.atc.spindle_tool = 2;
         assert!(not_ready(&s, &ticked()).unwrap().contains("T2"));
         s.atc.spindle_tool = 0;

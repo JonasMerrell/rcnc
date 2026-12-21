@@ -82,35 +82,55 @@ If Z was already homed, the log also says how far off the last home was. That is
 
 ## One time: capturing `nose_z`
 
-`nose_z` has to be measured with Z homed. With the sensor dead, the first capture borrows the empty
-collet's setter touch: `tool_change.empty_touch_z`, about Z-107.4 on the DMC2. That value was calibrated
-while the sensor still worked, so it carries the sensor's machine Z.
+`nose_z` has to be measured with Z homed, and with the sensor dead nothing homes Z exactly. So for the
+first capture you put Z at a height you know by hand, tell rcnc what it is (**Set Z here**), and capture
+from that. `nose_z` is only as good as that height. About 0.05 mm is the aim and the rack's heights can
+be taught again, so a careful hand setting is enough.
 
-1. Put the collet nut with an **empty collet** on the spindle, as it was when `empty_touch_z` was
-   calibrated. No tool.
-2. Jog Z up clear. Open the Home dialog and tick *jogged up clear*. Under **Capture the bare nose's
-   touch**, press **First time: home Z with the collet nut and an empty collet on**.
-   - This homes Y, X, then Z on the setter's **centre**, setting Z so the empty collet's touch reads
-     `empty_touch_z`.
-3. Take the nut and collet off by hand. Don't E-stop or reset in between, or Z needs homing again.
-4. Open the Home dialog again, tick *the spindle is bare*, and press **Capture now**.
+### Pick the height you know
+
+Use the first of these you can:
+
+1. **A rack pocket's seat (best).** A pocket's `seat_z` is the spindle's machine Z with a fully
+   screwed-on nut resting on the pocket's floor, saved while the sensor still worked. Setting Z from a
+   pocket lines Z up with the rack's saved heights, and the rack is what Z's accuracy is for.
+   - Screw a nut, with an empty collet or none, fully onto the spindle by hand.
+   - Over the pocket (its `x`, `y`), jog Z down in small steps (0.1 mm, then 0.01 mm) until the nut
+     just rests on the floor, before the floor's spring starts to give.
+   - Type that pocket's `seat_z`.
+2. **The top of Z.** The sensor used to home Z at Z+8 near the top of its travel. Jog up slowly
+   to where it used to stop after homing and type `8`. This is good to a mm or so, not to 0.05 mm.
+   Afterwards, teach the rack's seat heights again and set up any saved work offsets again (see
+   [What a homing error shifts](#what-a-homing-error-shifts)).
+
+`tool_change.empty_touch_z` can't be used for this: it isn't set on the DMC2 any more.
+
+### Steps
+
+1. Home X and Y with their own **Home** buttons on the DRO. They still have sensors.
+2. Jog Z to the height you chose, as above. While Z isn't homed it jogs at 15% speed with no top limit.
+3. Open the Home dialog (**Ref All Home**). Under **Capture the bare nose's touch**, type the machine Z
+   and press **Set Z here**.
+   - It must lie inside Z's travel (Z-130 to Z+8).
+   - Z counts as homed from that height, with its top limited at Z+8. Nothing else checks the height.
+4. Jog up clear. Take the nut and collet off by hand. Don't E-stop or reset in between, or Z needs
+   setting again.
+5. In the Home dialog, tick *the spindle is bare* and press **Capture now**.
    - The bare nose touches the setter at the offset, and rcnc keeps that Z as `nose_z`.
-   - Capture refuses a touch that isn't at least 0.5 mm below `empty_touch_z` (*is a nut or collet still
-     on the nose?*).
-   - It also refuses a touch within 3 mm of the bottom of Z's travel.
-5. Press **Capture now** 3 to 5 more times. Each line in the log gives the new value and how far it is from
-   the last one (`was Z…: +0.0xx mm`).
+   - Capture refuses a touch within 3 mm of the bottom of Z's travel.
+   - If `tool_change.empty_touch_z` is set, it also refuses a touch that isn't at least 0.5 mm below it
+     (*is a nut or collet still on the nose?*).
+6. Press **Capture now** 2 or 3 more times. Each log line gives the new value and how far it is from the
+   last one (`was Z…: +0.0xx mm`).
    - They should agree to about 0.05 mm.
    - If they don't, the off-centre touch is probably tilting the setter's plunger (see below).
    - The last capture is the one kept.
+7. If you set Z from the top of Z (choice 2), teach the rack's seat heights and any work offsets again
+   now.
 
-After that, homing needs nothing but a bare spindle. You can capture again any time the machine is
-homed, for example after the setter is moved or serviced. Capturing again makes the new `nose_z` the
-reference, so do it only with a trusted Z.
-
-Without `empty_touch_z` there is no sensor-era Z to borrow. A typed-in `nose_z` (for example,
-`empty_touch_z` minus how far the nut stands below the nose face) is only as good as that measurement,
-and every machine-Z value below moves with its error.
+After that, homing needs nothing but a bare spindle. You can capture again any time Z is homed, for
+example after the setter is moved or serviced. A new capture becomes the reference, so capture only
+with a Z you trust, normally right after a setter home.
 
 ## The offset
 
@@ -174,7 +194,7 @@ relative to the machine:
 - **Tool rack**: every pocket's `seat_z` and the heights worked out from it (threading on, taps, the
   release plunge), plus `clearance_z`. This is the one that matters: the target is the 0.05 mm aim above,
   well inside the pocket's sprung travel.
-- `tool_change.empty_touch_z`, and so the stick-out check, and the rack's recorded setter touches
+- `tool_change.empty_touch_z` (when set), and so the stick-out check, and the rack's recorded setter touches
   (`atc.setter_hit`, `atc.length_ref`), which the slip check compares with.
 - **Saved work offsets** stored in machine coordinates: G54–G59 Z (the vise Z0, for example).
 - Fixed machine heights: `tool_change.z`, `probing.setter.travel_z`, `wash_down.z`, and `G53` moves in
