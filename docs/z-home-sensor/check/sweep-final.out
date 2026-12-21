@@ -1,0 +1,57 @@
+  bracket vs Z/DMC2 Simple Z axis v4:1/hgh15ca_1:2 (Z rail R): 11.50
+  sensor vs Z/DMC2 Simple Z axis v4:1/hgh15ca_1:2 (Z rail R): 7.41
+  inner nut+washer vs Z/DMC2 Simple Z axis v4:1/hgh15ca_1:2 (Z rail R): 6.46
+  bracket vs Z/Head/Spindle clamp (square, est): 8.50
+  sensor vs Z/Head/Spindle clamp (square, est): 6.05
+  inner nut+washer vs Z/Head/Spindle clamp (square, est): 3.52
+  bracket vs Z/Head/Z plate: 11.50
+  sensor vs Z/Head/Z plate: 3.75
+  inner nut+washer vs Z/Head/Z plate: 5.90
+  target vs X/DMC2 Simple X axis v3:1/hgh15ca_1 (1):1: 9.48
+  target vs X/DMC2 Simple X axis v3:1/=>[0:1:1:8]: 9.48
+  target vs X/bracket+sensor bracket: 8.75
+  target vs X/bracket+sensor sensor: 1.00
+  target vs X/bracket+sensor inner nut+washer: 3.15
+  bracket vs base/DMC2 Simple Base v5:1/hgh15ca_1:4: 10.46
+  bracket vs base/X axis/X limit switch (est): 1000000000.00
+    1.00 mm  target                       vs X/bracket+sensor sensor                                 worst at dz=7.199999999999989
+    3.15 mm  target                       vs X/bracket+sensor inner nut+washer                       worst at dz=0.6999999999999886
+    3.52 mm  inner nut+washer             vs Z/Head/Spindle clamp (square, est)                      worst at dz=15.55
+    3.75 mm  sensor                       vs Z/Head/Z plate                                          worst at dz=133.3
+    5.90 mm  inner nut+washer             vs Z/Head/Z plate                                          worst at dz=-14.7
+    6.05 mm  sensor                       vs Z/Head/Spindle clamp (square, est)                      worst at dz=15.55
+    6.46 mm  inner nut+washer             vs Z/DMC2 Simple Z axis v4:1/hgh15ca_1:2 (Z rail R)        worst at dz=113.8
+    7.41 mm  sensor                       vs Z/DMC2 Simple Z axis v4:1/hgh15ca_1:2 (Z rail R)        worst at dz=97.55
+    8.50 mm  bracket                      vs Z/Head/Spindle clamp (square, est)                      worst at dz=28.8
+    8.75 mm  target                       vs X/bracket+sensor bracket                                worst at dz=-1.3000000000000114
+    9.48 mm  target                       vs X/DMC2 Simple X axis v3:1/hgh15ca_1 (1):1               worst at dz=0.19999999999998863
+    9.48 mm  target                       vs X/DMC2 Simple X axis v3:1/=>[0:1:1:8]                   worst at dz=-97.30000000000001
+   10.46 mm  bracket                      vs base/DMC2 Simple Base v5:1/hgh15ca_1:4                  worst at dx=218.3
+   11.50 mm  bracket                      vs Z/Head/Z plate                                          worst at dz=-6.699999999999999
+   11.50 mm  bracket                      vs Z/DMC2 Simple Z axis v4:1/hgh15ca_1:2 (Z rail R)        worst at dz=56.05
+   15.00 mm  boot + cable bend allowance  vs Z/DMC2 Simple Z axis v4:1/hgh15ca_1:2 (Z rail R)        worst at dz=never within (bbox)
+   15.00 mm  boot + cable bend allowance  vs Z/Head/Spindle                                          worst at dz=never within (bbox)
+   15.00 mm  boot + cable bend allowance  vs Z/Head/Spindle clamp (square, est)                      worst at dz=never within (bbox)
+   15.00 mm  boot + cable bend allowance  vs Z/Head/Z plate                                          worst at dz=never within (bbox)
+   15.00 mm  boot + cable bend allowance  vs base/DMC2 Simple Base v5:1/=>[0:1:1:4]                  worst at dx=never within (bbox)
+   15.00 mm  boot + cable bend allowance  vs base/DMC2 Simple Base v5:1/hgh15ca_1:4                  worst at dx=never within (bbox)
+   15.00 mm  boot + cable bend allowance  vs base/X axis/X limit switch (est)                        worst at dx=never within (bbox)
+   15.00 mm  bracket                      vs Z/Head/Spindle                                          worst at dz=never within (bbox)
+   15.00 mm  bracket                      vs base/DMC2 Simple Base v5:1/=>[0:1:1:4]                  worst at dx=never within (bbox)
+   15.00 mm  bracket                      vs base/X axis/X limit switch (est)                        worst at dx=>=15 everywhere
+   15.00 mm  inner nut+washer             vs Z/Head/Spindle                                          worst at dz=never within (bbox)
+   15.00 mm  inner nut+washer             vs base/DMC2 Simple Base v5:1/=>[0:1:1:4]                  worst at dx=never within (bbox)
+   15.00 mm  inner nut+washer             vs base/DMC2 Simple Base v5:1/hgh15ca_1:4                  worst at dx=never within (bbox)
+   15.00 mm  inner nut+washer             vs base/X axis/X limit switch (est)                        worst at dx=never within (bbox)
+   15.00 mm  outer washer+nut             vs Z/DMC2 Simple Z axis v4:1/hgh15ca_1:2 (Z rail R)        worst at dz=never within (bbox)
+   15.00 mm  outer washer+nut             vs Z/Head/Spindle                                          worst at dz=never within (bbox)
+   15.00 mm  outer washer+nut             vs Z/Head/Spindle clamp (square, est)                      worst at dz=never within (bbox)
+   15.00 mm  outer washer+nut             vs Z/Head/Z plate                                          worst at dz=never within (bbox)
+   15.00 mm  outer washer+nut             vs base/DMC2 Simple Base v5:1/=>[0:1:1:4]                  worst at dx=never within (bbox)
+   15.00 mm  outer washer+nut             vs base/DMC2 Simple Base v5:1/hgh15ca_1:4                  worst at dx=never within (bbox)
+   15.00 mm  outer washer+nut             vs base/X axis/X limit switch (est)                        worst at dx=never within (bbox)
+   15.00 mm  sensor                       vs Z/Head/Spindle                                          worst at dz=never within (bbox)
+   15.00 mm  sensor                       vs base/DMC2 Simple Base v5:1/=>[0:1:1:4]                  worst at dx=never within (bbox)
+   15.00 mm  sensor                       vs base/DMC2 Simple Base v5:1/hgh15ca_1:4                  worst at dx=never within (bbox)
+   15.00 mm  sensor                       vs base/X axis/X limit switch (est)                        worst at dx=never within (bbox)
+pairs checked: 45
