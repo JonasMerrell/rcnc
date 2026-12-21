@@ -356,14 +356,19 @@ impl App {
         });
         changed |= ui.checkbox(&mut c.tool_change_touch_off, "Measure the new tool on the tool setter").changed();
         ui.horizontal(|ui| {
-            ui.label("It's measured twice; the readings may differ by");
+            ui.label("Slow touches");
+            changed |= ui
+                .add(DragValue::new(&mut c.probing.setter.slow_touches).speed(0.05).range(2..=9))
+                .on_hover_text("The reading is their median. With three or more, one touch that agrees with none of the others is left out, with a warning in the log")
+                .changed();
+            ui.label("; they may differ by");
             changed |= ui
                 .add(DragValue::new(&mut c.probing.setter.repeat_tolerance).speed(0.001).range(0.001..=1.0).max_decimals(3).suffix(" mm"))
                 .changed();
         });
         changed |= ui
             .checkbox(&mut c.tool_change.setter_coolant, "Flood coolant on the setter for the fast touch")
-            .on_hover_text("Washes chips off the setter on the way down; off for the two slow touches. Never with a touch probe in")
+            .on_hover_text("Washes chips off the setter on the way down; off for the slow touches. Never with a touch probe in")
             .changed();
         ui.add_enabled_ui(c.tool_change.setter_coolant, |ui| {
             ui.horizontal(|ui| {
@@ -686,6 +691,17 @@ impl App {
                 changed |= labelled(ui, "Stylus diameter (nominal)", &mut p.stylus_diameter, 0.01, " mm");
                 changed |= labelled(ui, "Touch plate", &mut p.plate_thickness, 0.01, " mm");
                 changed |= labelled(ui, "Boss size", &mut p.boss_size, 0.5, " mm");
+                ui.label(RichText::new("Touch must hold").color(MUTED)).on_hover_text(
+                    "Glitch filter: a touch counts only once the probe input has stayed on this long with the axis \
+                     stopped. A noise spike that stops the board early is logged and the move carries on. The wait \
+                     adds nothing to the reading. 0 = off. The inputs are read about every 25 ms",
+                );
+                changed |= ui.add(DragValue::new(&mut p.trip_confirm_ms).speed(1.0).range(0.0..=1000.0).max_decimals(0).suffix(" ms")).changed();
+                ui.end_row();
+                ui.label(RichText::new("Glitches allowed per move").color(MUTED))
+                    .on_hover_text("More than this many glitches on one probe move fail it as a noisy probe input");
+                changed |= ui.add(DragValue::new(&mut p.max_glitches).speed(0.1).range(0..=50)).changed();
+                ui.end_row();
             });
             ui.add_space(6.0);
             section_title(ui, "Tool setter (machine coordinates)");

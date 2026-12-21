@@ -280,7 +280,7 @@ pub struct ToolChangeSettings {
     /// program's next M7/M8 turns it on again.
     pub return_to_start: bool,
     /// Run the flood coolant over the tool setter for the fast search down onto it, to wash chips off it;
-    /// off for the two slow touches. Never with a touch probe in the spindle.
+    /// off for the slow touches. Never with a touch probe in the spindle.
     pub setter_coolant: bool,
     /// Seconds to wait after the coolant goes off before the slow touches, so the spray stops and the setter
     /// drains.
@@ -563,6 +563,9 @@ impl MachineConfig {
             ("tool setter repeat tolerance", p.setter.repeat_tolerance),
         ] {
             positive(name, v)?;
+        }
+        if !(p.trip_confirm_ms >= 0.0 && p.trip_confirm_ms <= 1000.0) {
+            return Err("probe trip confirm time must be between 0 and 1000 ms".into());
         }
         if self.soft_limits {
             let inside = |name: &str, pos: [f64; 3]| {

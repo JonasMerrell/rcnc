@@ -399,8 +399,8 @@ impl Controller {
     }
 }
 
-/// Measure the tool twice on the setter. If the readings agree, set work Z
-/// from their average; if not, lift off the setter and wait for the operator
+/// Measure the tool on the setter (`slow_touches` slow touches). If the
+/// readings agree, set work Z from their median (see `probing::slow_reading`); if not, lift off the setter and wait for the operator
 /// to check things, then measure again.
 ///
 /// A cutting tool's fast search down onto the setter runs with the flood
@@ -439,7 +439,7 @@ pub(super) fn measure_steps(c: &Controller) -> Vec<Step> {
         steps.push(Step::Wait(drain));
     }
     steps.extend(probing::setter_slow(&s));
-    steps.push(Step::Then(Box::new(move |c, hits| match probing::setter_reading(&s, hits) {
+    steps.push(Step::Then(Box::new(move |c, hits| match probing::setter_reading(c, &s, hits) {
         Ok(hit) => match c.stickout_problem(hit) {
             None => Ok(probing::touch_off(c, &s, hit)),
             Some(e) => Ok(mismatch(c, &s, e)),
