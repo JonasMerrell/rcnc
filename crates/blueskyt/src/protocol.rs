@@ -211,7 +211,7 @@ fn input_code(input: &Input) -> u8 {
 pub fn handshake(config: &machine::MachineConfig, setup: &BoardSetup) -> Payload {
     let mut p = with_cmd(cmd::HANDSHAKE);
     for (axis, signal) in input_signal::HOME.iter().enumerate() {
-        if let Some(input) = config.axes[axis].home_input.filter(|_| config.axes[axis].enabled) {
+        if let Some(input) = config.axes[axis].home_switch().filter(|_| config.axes[axis].enabled) {
             p[*signal] = input_code(&input);
         }
     }

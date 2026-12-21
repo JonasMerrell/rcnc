@@ -833,6 +833,7 @@ impl App {
                 labelled(ui, "Home pull-off", &mut draft.home_pulloff, 0.1, " mm");
                 labelled(ui, "Slow home speed", &mut draft.home_latch_speed, 0.01, " × seek");
             });
+            z_home_setting(ui, draft);
             renderer_setting(ui, &mut draft.renderer);
             ui.add_space(10.0);
             if let Some(cmd) = home_test_section(ui, &s, &mut self.ht_axis, &mut self.ht_cycles, &mut self.ht_away) {
@@ -1017,6 +1018,33 @@ mod tests {
     }
 }
 
+/// How Z homes: on its sensor, or (with the sensor dead) on the tool setter with a reference tool.
+fn z_home_setting(ui: &mut egui::Ui, draft: &mut machine::MachineConfig) {
+    use machine::HomeMethod;
+    let z = &mut draft.axes[2];
+    if !z.enabled {
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.label("Z homes");
+        ui.selectable_value(&mut z.home_method, HomeMethod::Sensor, "on its sensor");
+        ui.selectable_value(&mut z.home_method, HomeMethod::ToolSetter, "on the tool setter");
+    })
+    .response
+    .on_hover_text("On the tool setter: for a dead Z home sensor. Y and X home, then a reference tool is touched off on the setter and Z set from its recorded touch (docs/z-home-on-setter.md). The Z sensor is then ignored.");
+    if draft.axes[2].home_method == HomeMethod::ToolSetter {
+        egui::Grid::new("setter-home").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+            labelled(ui, "Setter search feed", &mut draft.setter_home.search_feed, 10.0, " mm/min");
+            labelled(ui, "Nose touch offset X", &mut draft.setter_home.offset[0], 0.1, " mm");
+            labelled(ui, "Nose touch offset Y", &mut draft.setter_home.offset[1], 0.1, " mm");
+            let mut pct = draft.setter_home.unhomed_jog * 100.0;
+            if labelled(ui, "Unhomed Z jog speed", &mut pct, 1.0, " % of jog") {
+                draft.setter_home.unhomed_jog = pct / 100.0;
+            }
+        });
+    }
+}
+
 /// Homing test: re-home one axis many times and show how far each home
 /// landed from the one before.
 fn home_test_section(
@@ -1038,7 +1066,7 @@ fn home_test_section(
     );
     let running = s.home_test.as_ref().is_some_and(|t| t.running) && s.mode == Mode::Homing;
     ui.horizontal_wrapped(|ui| {
-        for (i, _) in s.config.axes.iter().enumerate().filter(|(_, a)| a.enabled && a.home_input.is_some()) {
+        for (i, _) in s.config.axes.iter().enumerate().filter(|(_, a)| a.enabled && a.home_switch().is_some()) {
             ui.selectable_value(axis, i, AXIS_LETTERS[i].to_string());
         }
         ui.label(RichText::new("Re-homes").color(MUTED));

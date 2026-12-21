@@ -241,6 +241,8 @@ pub struct Simulator {
     /// Ignore the probe as the stop pin of single-axis moves (a board or pin
     /// setting that doesn't stop probes); home switches still stop homing.
     pub ignore_stop_pin: bool,
+    /// Inputs that read active whatever happens (a dead sensor stuck on).
+    pub stuck_inputs: Vec<Input>,
 }
 
 /// The DMC2 with the tool setter and change position where the simulator's
@@ -393,6 +395,7 @@ impl Simulator {
             probe_override: false,
             estop_pressed: false,
             ignore_stop_pin: false,
+            stuck_inputs: Vec::new(),
         }
     }
 
@@ -402,6 +405,9 @@ impl Simulator {
 
     fn input_active(&self, input: &Input) -> bool {
         let Some(c) = &self.config else { return false };
+        if self.stuck_inputs.contains(input) {
+            return true;
+        }
         if Some(*input) == c.probe {
             let p = &self.physical;
             let in_bore = self.world.bores.iter().any(|(c, r)| {

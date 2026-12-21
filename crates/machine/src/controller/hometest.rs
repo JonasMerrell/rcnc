@@ -75,7 +75,7 @@ impl Controller {
     /// the switch between them. An axis that isn't homed yet is homed once
     /// first (not recorded).
     pub(super) fn start_home_test(&mut self, axis: usize, cycles: usize, away: f64) {
-        let Some(a) = self.config.axes.get(axis).filter(|a| a.enabled && a.home_input.is_some()) else {
+        let Some(a) = self.config.axes.get(axis).filter(|a| a.enabled && a.home_switch().is_some()) else {
             return self.info("Homing test: that axis has no home switch");
         };
         let span = super::travel_steps(a) as f64 / a.steps_per_unit;
